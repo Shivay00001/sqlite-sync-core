@@ -353,17 +353,20 @@ class TestProductionAuthRBACAndLimits:
                 require_auth=True,
                 api_keys=["secret-relay-key"],
             )
-            fc = flask_app.test_client()
-            assert fc.get("/sync/ready").status_code == 200
-            assert fc.post("/sync/handshake", json={"device_id": "d1"}).status_code == 401
-            assert (
-                fc.post(
-                    "/sync/handshake",
-                    json={"device_id": "d1"},
-                    headers={"X-API-Key": "secret-relay-key"},
-                ).status_code
-                == 200
-            )
+            try:
+                fc = flask_app.test_client()
+                assert fc.get("/sync/ready").status_code == 200
+                assert fc.post("/sync/handshake", json={"device_id": "d1"}).status_code == 401
+                assert (
+                    fc.post(
+                        "/sync/handshake",
+                        json={"device_id": "d1"},
+                        headers={"X-API-Key": "secret-relay-key"},
+                    ).status_code
+                    == 200
+                )
+            finally:
+                flask_app.sync_server.close()
 
     def test_http_transport_api_key_auth_and_rbac(self):
         """Real HTTPTransport with api_key/ssk_ auto-detection against live uvicorn + AuthManager."""

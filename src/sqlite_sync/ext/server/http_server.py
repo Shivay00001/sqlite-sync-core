@@ -642,6 +642,7 @@ def create_sync_server(
     
     app = Flask(__name__)
     server = SyncServer(db_path, requests_per_minute, p2p_mode=p2p_mode, p2p_db_path=p2p_db_path)
+    app.sync_server = server
     rate_limiter = server._rate_limiter
     valid_api_keys = set(api_keys or [])
     
