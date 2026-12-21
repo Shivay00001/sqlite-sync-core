@@ -145,26 +145,53 @@ class LogCompactor:
         
         cutoff_time = row[0]
         
-        # Build delete query
-        if keep_local:
-            cursor = self._conn.execute(
-                """
-                DELETE FROM sync_operations
-                WHERE created_at < ? AND is_local = 0
+        # Build filter for prunable ops (preserve ops referenced by unresolved conflicts)
+        where_clause = "created_at < ?" if not keep_local else "created_at < ? AND is_local = 0"
+        prunable_subquery = (
+            f"SELECT op_id FROM sync_operations WHERE {where_clause} "
+            f"AND op_id NOT IN ("
+            f"  SELECT local_op_id FROM sync_conflicts WHERE resolved_at IS NULL "
+            f"  UNION "
+            f"  SELECT remote_op_id FROM sync_conflicts WHERE resolved_at IS NULL "
+            f"  UNION "
+            f"  SELECT resolution_op_id FROM sync_conflicts WHERE resolved_at IS NULL AND resolution_op_id IS NOT NULL"
+            f")"
+        )
+
+        # Detach foreign-key references safely inside an explicit transaction
+        self._conn.execute("BEGIN")
+        try:
+            # 1. Remove already-resolved conflicts referencing pruned ops
+            self._conn.execute(
+                f"""
+                DELETE FROM sync_conflicts
+                WHERE resolved_at IS NOT NULL AND (
+                    local_op_id IN ({prunable_subquery})
+                    OR remote_op_id IN ({prunable_subquery})
+                    OR resolution_op_id IN ({prunable_subquery})
+                )
                 """,
-                (cutoff_time,)
+                (cutoff_time, cutoff_time, cutoff_time),
             )
-        else:
-            cursor = self._conn.execute(
-                """
-                DELETE FROM sync_operations
-                WHERE created_at < ?
+            # 2. Clear parent_op_id on surviving ops whose parent is being pruned
+            self._conn.execute(
+                f"""
+                UPDATE sync_operations
+                SET parent_op_id = NULL
+                WHERE parent_op_id IN ({prunable_subquery})
                 """,
-                (cutoff_time,)
+                (cutoff_time,),
             )
-        
-        deleted = cursor.rowcount
-        self._conn.commit()
+            # 3. Delete prunable operations
+            cursor = self._conn.execute(
+                f"DELETE FROM sync_operations WHERE op_id IN ({prunable_subquery})",
+                (cutoff_time,),
+            )
+            deleted = cursor.rowcount
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
         
         # Vacuum to reclaim space
         self._conn.execute("VACUUM")
@@ -207,7 +234,9 @@ class LogCompactor:
         total_rows = 0
         
         for table in table_names:
-            cursor = self._conn.execute(f"SELECT * FROM {table}")
+            if not table.replace("_", "").isalnum():
+                continue
+            cursor = self._conn.execute(f'SELECT * FROM "{table}"')
             rows = cursor.fetchall()
             columns = [desc[0] for desc in cursor.description]
             snapshot_data[table] = {

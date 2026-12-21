@@ -1,14 +1,19 @@
+import hmac
 import os
 import logging
+import threading
 import time
+from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from typing import List, Optional, Dict, Any
 from fastapi import FastAPI, HTTPException, Depends, Header, Request, status, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel
 
+from sqlite_sync.config import MAX_BUNDLE_OPERATIONS
 from sqlite_sync.engine import SyncEngine
 from sqlite_sync.log.operations import SyncOperation
+from sqlite_sync.metrics import get_registry, sync_operations_total, sync_conflicts_total
 from sqlite_sync.security import SecurityManager, SignedBundle
 
 # Configure logging
@@ -37,10 +42,43 @@ DB_PATH = os.environ.get("SQLITE_SYNC_DB_PATH", "sync_server.db")
 NONCE_DB_PATH = os.environ.get("SQLITE_SYNC_NONCE_DB_PATH", "sync_nonces.db")
 SIGNING_SECRET = os.environ.get("SQLITE_SYNC_SIGNING_SECRET", "change-me-in-production")
 SERVER_DEVICE_ID = os.environ.get("SQLITE_SYNC_SERVER_ID", "server-001").encode()
+SYNC_ENV = os.environ.get("SQLITE_SYNC_ENV", "development").lower()
+RATE_LIMIT_RPM = int(os.environ.get("SQLITE_SYNC_RATE_LIMIT_RPM", "600"))
+MAX_PULL_LIMIT = 10_000
+
+
+class SlidingWindowRateLimiter:
+    """Thread-safe per-key sliding-window rate limiter (requests per minute)."""
+
+    def __init__(self, requests_per_minute: int = 600):
+        self.rpm = max(1, requests_per_minute)
+        self._hits: Dict[str, deque[float]] = defaultdict(deque)
+        self._lock = threading.Lock()
+
+    def allow(self, key: str) -> tuple[bool, int]:
+        now = time.monotonic()
+        cutoff = now - 60.0
+        with self._lock:
+            bucket = self._hits[key]
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+            if len(bucket) >= self.rpm:
+                retry_after = max(1, int(60.0 - (now - bucket[0])))
+                return False, retry_after
+            bucket.append(now)
+            return True, 0
+
+
+rate_limiter = SlidingWindowRateLimiter(RATE_LIMIT_RPM)
+
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    logger.info(f"Starting Sync Server with DB: {DB_PATH}")
+    if SYNC_ENV == "production" and SIGNING_SECRET == "change-me-in-production":
+        raise RuntimeError(
+            "Refusing to start in production with default SQLITE_SYNC_SIGNING_SECRET"
+        )
+    logger.info(f"Starting Sync Server (env={SYNC_ENV}) with DB: {DB_PATH}")
     try:
         with SyncEngine(DB_PATH) as engine:
             engine.initialize()
@@ -84,6 +122,15 @@ async def verify_request(
     All state-changing endpoints must use this dependency.
     """
     try:
+        # 0. Rate limiting
+        allowed, retry_after = rate_limiter.allow(x_sync_device_id)
+        if not allowed:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Rate limit exceeded",
+                headers={"Retry-After": str(retry_after)},
+            )
+
         # 1. Read raw body
         body_bytes = await request.body()
         
@@ -144,6 +191,37 @@ async def general_exception_handler(request: Request, exc: Exception):
 async def health_check():
     return {"status": "ok", "service": "sqlite-sync"}
 
+
+@app.get("/sync/ready")
+async def readiness_check(engine: SyncEngine = Depends(get_engine)):
+    """Readiness probe verifying SQLite connectivity, quick_check, and schema."""
+    try:
+        with engine:
+            conn = engine.connection
+            check = conn.execute("PRAGMA quick_check").fetchone()
+            if not check or check[0] != "ok":
+                return JSONResponse(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    content={"status": "not_ready", "reason": "integrity_check_failed"},
+                )
+            _ = engine.get_schema_version()
+            return {"status": "ready", "service": "sqlite-sync"}
+    except Exception as e:
+        logger.error(f"Readiness check failed: {e}")
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"status": "not_ready", "reason": "database_unavailable"},
+        )
+
+
+@app.get("/sync/metrics")
+async def metrics_endpoint():
+    """Prometheus text exposition endpoint."""
+    return PlainTextResponse(
+        content=get_registry().export_prometheus(),
+        media_type="text/plain; version=0.0.4; charset=utf-8",
+    )
+
 @app.post("/sync/handshake", dependencies=[Depends(verify_request)])
 async def handshake(request: HandshakeRequest, engine: SyncEngine = Depends(get_engine)):
     """Exchange vector clocks and device info."""
@@ -192,15 +270,32 @@ async def handshake(request: HandshakeRequest, engine: SyncEngine = Depends(get_
     except HTTPException:
         raise
     except Exception as e:
-        logger.exception("Handshake failed")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception(f"Handshake failed: {e}")
+        raise HTTPException(status_code=500, detail="Internal Sync Error")
 
 
 @app.post("/sync/push", dependencies=[Depends(verify_request)])
-async def push_operations(request: PushRequest, engine: SyncEngine = Depends(get_engine)):
+async def push_operations(
+    request: PushRequest,
+    x_sync_device_id: str = Header(..., alias="X-Sync-Device-Id"),
+    engine: SyncEngine = Depends(get_engine),
+):
     """Receive operations from a client."""
     try:
+        if not hmac.compare_digest(request.device_id.lower(), x_sync_device_id.lower()):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Device ID mismatch",
+            )
+        if len(request.operations) > MAX_BUNDLE_OPERATIONS:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"Batch exceeds max limit of {MAX_BUNDLE_OPERATIONS} operations",
+            )
+
         source_device_id = bytes.fromhex(request.device_id)
+        if len(source_device_id) != 16:
+            raise HTTPException(status_code=400, detail="device_id must be 16 bytes (32 hex chars)")
         
         # Deserialize operations
         ops = []
@@ -229,6 +324,9 @@ async def push_operations(request: PushRequest, engine: SyncEngine = Depends(get
                 source_device_id=source_device_id,
                 bundle_id=bytes.fromhex(request.bundle_id) if request.bundle_id else None
             )
+            sync_operations_total.inc(result.applied_count, op_type="push", status="applied")
+            if result.conflict_count:
+                sync_conflicts_total.inc(result.conflict_count, table="batch")
             
             return {
                 "accepted_count": result.applied_count,
@@ -236,45 +334,50 @@ async def push_operations(request: PushRequest, engine: SyncEngine = Depends(get
                 "duplicate_count": result.duplicate_count
             }
             
+    except HTTPException:
+        raise
+    except (ValueError, KeyError) as e:
+        raise HTTPException(status_code=400, detail=f"Invalid operation payload: {e}")
     except Exception as e:
-        logger.exception("Push failed")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception(f"Push failed: {e}")
+        raise HTTPException(status_code=500, detail="Internal Sync Error")
 
 @app.post("/sync/pull", dependencies=[Depends(verify_request)])
-async def pull_operations(request: PullRequest, engine: SyncEngine = Depends(get_engine)):
+async def pull_operations(
+    request: PullRequest,
+    x_sync_device_id: str = Header(..., alias="X-Sync-Device-Id"),
+    engine: SyncEngine = Depends(get_engine),
+):
     """Send operations to a client."""
     try:
+        if not hmac.compare_digest(request.device_id.lower(), x_sync_device_id.lower()):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Device ID mismatch",
+            )
+        effective_limit = max(1, min(request.limit, MAX_PULL_LIMIT))
         with engine:
             # Get operations since the client's vector clock
             ops = engine.get_new_operations(since_vector_clock=request.since_vector_clock)
+            has_more = len(ops) > effective_limit
+            ops = ops[:effective_limit]
             
             # Serialize
-            serialized_ops = []
-            for op in ops:
-                serialized_ops.append({
-                    "op_id": op.op_id.hex(),
-                    "device_id": op.device_id.hex(),
-                    "parent_op_id": op.parent_op_id.hex() if op.parent_op_id else None,
-                    "vector_clock": op.vector_clock,
-                    "table_name": op.table_name,
-                    "op_type": op.op_type,
-                    "row_pk": op.row_pk.hex(),
-                    "old_values": op.old_values.hex() if op.old_values else None,
-                    "new_values": op.new_values.hex() if op.new_values else None,
-                    "schema_version": op.schema_version,
-                    "created_at": op.created_at,
-                    "hlc": op.hlc if isinstance(op.hlc, str) else (op.hlc.hex() if op.hlc else None),
-                })
+            serialized_ops = [serialize_operation(op) for op in ops]
+            sync_operations_total.inc(len(serialized_ops), op_type="pull", status="sent")
                 
             return {
                 "operations": serialized_ops,
                 "count": len(serialized_ops),
+                "has_more": has_more,
                 "server_vector_clock": engine.get_vector_clock()
             }
             
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.exception("Pull failed")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception(f"Pull failed: {e}")
+        raise HTTPException(status_code=500, detail="Internal Sync Error")
 
 
 # =============================================================================
@@ -357,10 +460,11 @@ async def websocket_sync(websocket: WebSocket):
     - error: Error response
     """
     device_id = None
+    authenticated = False
     engine = None
     
     try:
-        # Initial connection - wait for handshake
+        # Initial connection - wait for authenticated handshake
         await websocket.accept()
         
         while True:
@@ -374,18 +478,19 @@ async def websocket_sync(websocket: WebSocket):
             # Handle handshake
             if msg_type == "handshake":
                 device_id = message.get("device_id", "unknown")
-                ws_manager.active_connections[device_id] = websocket
+                auth_token = message.get("auth_token") or ""
                 
-                # Authenticate using existing security primitives
-                auth_token = message.get("auth_token")
-                if auth_token:
-                    # Verify token matches signing secret (shared secret model)
-                    if auth_token != SIGNING_SECRET:
-                        await websocket.send_json({
-                            "type": "error",
-                            "message": "Authentication failed"
-                        })
-                        break
+                # Constant-time mandatory shared-secret verification
+                if not hmac.compare_digest(auth_token.encode(), SIGNING_SECRET.encode()):
+                    await websocket.send_json({
+                        "type": "error",
+                        "message": "Authentication failed"
+                    })
+                    await websocket.close(code=1008)
+                    break
+
+                authenticated = True
+                ws_manager.active_connections[device_id] = websocket
                 
                 # Get engine and prepare response
                 engine = get_engine()
@@ -414,6 +519,14 @@ async def websocket_sync(websocket: WebSocket):
                     })
                 
                 logger.info(f"WebSocket handshake completed: {device_id}")
+
+            elif not authenticated:
+                await websocket.send_json({
+                    "type": "error",
+                    "message": "Handshake authentication required"
+                })
+                await websocket.close(code=1008)
+                break
             
             # Handle push (receive operations from client)
             elif msg_type == "push":
@@ -421,6 +534,12 @@ async def websocket_sync(websocket: WebSocket):
                     engine = get_engine()
                 
                 operations_data = message.get("operations", [])
+                if len(operations_data) > MAX_BUNDLE_OPERATIONS:
+                    await websocket.send_json({
+                        "type": "error",
+                        "message": f"Batch exceeds max limit of {MAX_BUNDLE_OPERATIONS} operations"
+                    })
+                    continue
                 ops = [deserialize_operation(op) for op in operations_data]
                 
                 with engine:
@@ -446,15 +565,18 @@ async def websocket_sync(websocket: WebSocket):
                     engine = get_engine()
                 
                 since_vc = message.get("since_vector_clock", {})
+                limit = max(1, min(int(message.get("limit", 1000)), MAX_PULL_LIMIT))
                 
                 with engine:
                     ops = engine.get_new_operations(since_vector_clock=since_vc)
-                    serialized_ops = [serialize_operation(op) for op in ops]
+                    has_more = len(ops) > limit
+                    serialized_ops = [serialize_operation(op) for op in ops[:limit]]
                     
                     await websocket.send_json({
                         "type": "pull_response",
                         "operations": serialized_ops,
                         "count": len(serialized_ops),
+                        "has_more": has_more,
                         "server_vector_clock": engine.get_vector_clock()
                     })
             

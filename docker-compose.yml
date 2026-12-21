@@ -7,17 +7,19 @@ services:
     ports:
       - "${NODE_A_PORT:-8000}:8000"
     environment:
+      SQLITE_SYNC_ENV: "${SQLITE_SYNC_ENV:-development}"
       SQLITE_SYNC_DB_PATH: /data/node_a.db
       SQLITE_SYNC_NONCE_DB_PATH: /data/node_a_nonces.db
       SQLITE_SYNC_SERVER_ID: "${NODE_A_SERVER_ID:-0000000000000000000000000000000a}"
       SQLITE_SYNC_SIGNING_SECRET: "${SQLITE_SYNC_SIGNING_SECRET:-change-me-in-production}"
+      SQLITE_SYNC_RATE_LIMIT_RPM: "${SQLITE_SYNC_RATE_LIMIT_RPM:-600}"
       SQLITE_SYNC_PORT: "8000"
     volumes:
       - node_a_data:/data
     networks:
       - sync_net
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/sync/health', timeout=3)"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/sync/ready', timeout=3)"]
       interval: 15s
       timeout: 5s
       retries: 3
@@ -32,17 +34,19 @@ services:
     ports:
       - "${NODE_B_PORT:-8001}:8000"
     environment:
+      SQLITE_SYNC_ENV: "${SQLITE_SYNC_ENV:-development}"
       SQLITE_SYNC_DB_PATH: /data/node_b.db
       SQLITE_SYNC_NONCE_DB_PATH: /data/node_b_nonces.db
       SQLITE_SYNC_SERVER_ID: "${NODE_B_SERVER_ID:-0000000000000000000000000000000b}"
       SQLITE_SYNC_SIGNING_SECRET: "${SQLITE_SYNC_SIGNING_SECRET:-change-me-in-production}"
+      SQLITE_SYNC_RATE_LIMIT_RPM: "${SQLITE_SYNC_RATE_LIMIT_RPM:-600}"
       SQLITE_SYNC_PORT: "8000"
     volumes:
       - node_b_data:/data
     networks:
       - sync_net
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/sync/health', timeout=3)"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/sync/ready', timeout=3)"]
       interval: 15s
       timeout: 5s
       retries: 3

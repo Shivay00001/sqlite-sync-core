@@ -44,6 +44,6 @@ VOLUME ["/data"]
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD python -c "import os, urllib.request; port=os.environ.get('SQLITE_SYNC_PORT','8000'); urllib.request.urlopen(f'http://127.0.0.1:{port}/sync/health', timeout=3)"
+    CMD python -c "import os, urllib.request; port=os.environ.get('SQLITE_SYNC_PORT','8000'); urllib.request.urlopen(f'http://127.0.0.1:{port}/sync/ready', timeout=3)"
 
 CMD ["sh", "-c", "exec uvicorn sqlite_sync.transport.server:app --host ${SQLITE_SYNC_HOST:-0.0.0.0} --port ${SQLITE_SYNC_PORT:-8000}"]

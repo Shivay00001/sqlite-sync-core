@@ -5,15 +5,51 @@ Applies sync operations to user tables.
 Operations are applied inside transactions for atomicity.
 """
 
+import re
 import sqlite3
 import logging
 
 from typing import Any
+from sqlite_sync.config import RESERVED_TABLE_NAMES
 from sqlite_sync.log.operations import SyncOperation
 from sqlite_sync.utils.msgpack_codec import unpack_dict, unpack_primary_key
-from sqlite_sync.errors import OperationError, DatabaseError
+from sqlite_sync.errors import OperationError, DatabaseError, ValidationError
 
 logger = logging.getLogger("sqlite_sync.apply")
+
+_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _validate_identifier(name: str, kind: str = "identifier") -> str:
+    """Validate a SQL identifier against strict allowlist to prevent SQL injection."""
+    if not isinstance(name, str) or not _IDENTIFIER_RE.match(name):
+        raise ValidationError(
+            f"Invalid SQL {kind}: {name!r}",
+            field=kind,
+            value=name,
+        )
+    return name
+
+
+def _quote_ident(name: str, kind: str = "identifier") -> str:
+    return f'"{_validate_identifier(name, kind)}"'
+
+
+def _validate_target_table(table_name: str) -> str:
+    """Ensure remote operations cannot mutate reserved or internal SQLite tables."""
+    _validate_identifier(table_name, "table_name")
+    lowered = table_name.lower()
+    if (
+        lowered in RESERVED_TABLE_NAMES
+        or lowered.startswith("sqlite_")
+        or lowered.startswith("sync_")
+    ):
+        raise OperationError(
+            f"Remote operation forbidden on reserved table: {table_name}",
+            table_name=table_name,
+        )
+    return table_name
+
 
 def apply_operation(
     conn: sqlite3.Connection,
@@ -22,6 +58,7 @@ def apply_operation(
     """
     Apply a sync operation to the user table.
     """
+    _validate_target_table(op.table_name)
     if op.op_type == "INSERT":
         _apply_insert(conn, op)
     elif op.op_type == "UPDATE":
@@ -57,14 +94,14 @@ def _apply_insert(conn: sqlite3.Connection, op: SyncOperation) -> None:
             table_name=op.table_name,
         )
     
-    columns = list(values_dict.keys())
+    q_table = _quote_ident(op.table_name, "table_name")
+    columns = [_quote_ident(col, "column_name") for col in values_dict.keys()]
     placeholders = ", ".join(["?"] * len(columns))
     column_list = ", ".join(columns)
     
-    sql = f"INSERT OR IGNORE INTO {op.table_name} ({column_list}) VALUES ({placeholders})"
+    sql = f"INSERT OR IGNORE INTO {q_table} ({column_list}) VALUES ({placeholders})"
     
     try:
-        # print(f"DEBUG: Applying INSERT to {op.table_name}: {values_dict}")
         conn.execute(sql, list(values_dict.values()))
     except sqlite3.Error as e:
         raise DatabaseError(
@@ -81,7 +118,8 @@ def _get_pk_columns(
     pk_len: int = 1,
 ) -> list[str]:
     """Query SQLite schema for primary key columns ordered by PK ordinal."""
-    cursor = conn.execute(f"PRAGMA table_info({table_name})")
+    q_table = _quote_ident(table_name, "table_name")
+    cursor = conn.execute(f"PRAGMA table_info({q_table})")
     columns_info = cursor.fetchall()
     pk_entries = [(info[5], info[1]) for info in columns_info if info[5] > 0]
     pk_entries.sort(key=lambda item: item[0])
@@ -100,11 +138,11 @@ def _build_pk_where(
     """Build parameterized WHERE clause targeting the table's real PK columns."""
     if isinstance(pk_value, (list, tuple)):
         pk_columns = _get_pk_columns(conn, table_name, fallback_keys, len(pk_value))
-        where_clause = " AND ".join(f"{col} = ?" for col in pk_columns)
+        where_clause = " AND ".join(f"{_quote_ident(col, 'column_name')} = ?" for col in pk_columns)
         where_values = list(pk_value)
     else:
         pk_columns = _get_pk_columns(conn, table_name, fallback_keys, 1)
-        where_clause = f"{pk_columns[0]} = ?"
+        where_clause = f"{_quote_ident(pk_columns[0], 'column_name')} = ?"
         where_values = [pk_value]
     return where_clause, where_values
 
@@ -130,12 +168,12 @@ def _apply_update(conn: sqlite3.Connection, op: SyncOperation) -> None:
             table_name=op.table_name,
         )
     
-    # Build SET clause
+    q_table = _quote_ident(op.table_name, "table_name")
     set_parts = []
     set_values = []
     
     for col, val in values_dict.items():
-        set_parts.append(f"{col} = ?")
+        set_parts.append(f"{_quote_ident(col, 'column_name')} = ?")
         set_values.append(val)
     
     set_clause = ", ".join(set_parts)
@@ -143,7 +181,7 @@ def _apply_update(conn: sqlite3.Connection, op: SyncOperation) -> None:
         conn, op.table_name, pk_value, list(values_dict.keys())
     )
     
-    sql = f"UPDATE {op.table_name} SET {set_clause} WHERE {where_clause}"
+    sql = f"UPDATE {q_table} SET {set_clause} WHERE {where_clause}"
     
     try:
         conn.execute(sql, set_values + where_values)
@@ -167,11 +205,12 @@ def _apply_delete(conn: sqlite3.Connection, op: SyncOperation) -> None:
     
     old_dict = unpack_dict(op.old_values)
     pk_value = unpack_primary_key(op.row_pk)
+    q_table = _quote_ident(op.table_name, "table_name")
     where_clause, where_values = _build_pk_where(
         conn, op.table_name, pk_value, list(old_dict.keys())
     )
     
-    sql = f"DELETE FROM {op.table_name} WHERE {where_clause}"
+    sql = f"DELETE FROM {q_table} WHERE {where_clause}"
     
     try:
         conn.execute(sql, where_values)
@@ -195,54 +234,26 @@ def apply_operation_raw(
     if not values_dict:
         return
 
+    _validate_target_table(table_name)
+    q_table = _quote_ident(table_name, "table_name")
     pk_value = unpack_primary_key(row_pk)
     
-    # 1. Try to see if row exists
-    # Build SET clause
     set_parts = []
     set_values = []
     for col, val in values_dict.items():
-        set_parts.append(f"{col} = ?")
+        set_parts.append(f"{_quote_ident(col, 'column_name')} = ?")
         set_values.append(val)
     set_clause = ", ".join(set_parts)
 
-    # Primary key handling
-    # Query database for PK columns
-    cursor = conn.execute(f"PRAGMA table_info({table_name})")
-    columns_info = cursor.fetchall()
-    pk_cols = [info[1] for info in columns_info if info[5] > 0]
-    pk_cols.sort(key=lambda x: [info[5] for info in columns_info if info[1] == x][0]) # Sort by pk index
-    
-    if not pk_cols:
-         # Fallback or error? For now fallback to first column but log warning
-         import sys
-         sys.stderr.write(f"WARNING: No PK found for {table_name}, assuming first col\n")
-         pk_cols = [list(values_dict.keys())[0]]
+    where_clause, where_values = _build_pk_where(
+        conn, table_name, pk_value, list(values_dict.keys())
+    )
 
-    # Primary key handling
-    if isinstance(pk_value, (list, tuple)):
-         # If composite PK, ensure we have enough columns
-         if len(pk_cols) != len(pk_value):
-              # This is a mismatch between schema and provided PK value
-              # Fallback to guessing if schema query failed/mismatched?
-              # But let's trust the schema query.
-              pass 
-         
-         where_clause = " AND ".join(f"{col} = ?" for col in pk_cols)
-         where_values = list(pk_value)
-    else:
-         # Single PK
-         pk_column = pk_cols[0]
-         where_clause = f"{pk_column} = ?"
-         where_values = [pk_value]
-
-    # Try UPDATE first
-    sql = f"UPDATE {table_name} SET {set_clause} WHERE {where_clause}"
+    sql = f"UPDATE {q_table} SET {set_clause} WHERE {where_clause}"
     cursor = conn.execute(sql, set_values + where_values)
     
     if cursor.rowcount == 0:
-        # If no rows updated, INSERT it
-        columns = list(values_dict.keys())
+        columns = [_quote_ident(col, "column_name") for col in values_dict.keys()]
         placeholders = ", ".join(["?"] * len(columns))
-        sql = f"INSERT OR IGNORE INTO {table_name} ({', '.join(columns)}) VALUES ({placeholders})"
+        sql = f"INSERT OR IGNORE INTO {q_table} ({', '.join(columns)}) VALUES ({placeholders})"
         conn.execute(sql, list(values_dict.values()))

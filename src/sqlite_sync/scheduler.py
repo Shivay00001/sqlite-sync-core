@@ -42,7 +42,7 @@ class SyncScheduler:
         self.on_status_change = on_status_change
         
         self._running = False
-        self._stop_event = asyncio.Event()
+        self._stop_event: Optional[asyncio.Event] = None
         self._thread: Optional[threading.Thread] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._status = SyncStatus.IDLE
@@ -65,7 +65,7 @@ class SyncScheduler:
     def stop(self):
         """Stop the sync scheduler."""
         self._running = False
-        if self._loop:
+        if self._loop and self._stop_event is not None:
             # Thread-safe way to stop
             self._loop.call_soon_threadsafe(self._stop_event.set)
         if self._thread:
@@ -78,6 +78,7 @@ class SyncScheduler:
     async def _run_loop(self):
         """Main async loop."""
         self._loop = asyncio.get_running_loop()
+        self._stop_event = asyncio.Event()
         logger.info(f"SyncScheduler started (interval={self.interval}s)")
         
         while self._running:
@@ -135,34 +136,34 @@ class SyncScheduler:
             local_vc, local_schema_ver = await self._run_in_executor(_get_status)
             
             remote_vc = await self.transport.exchange_vector_clock(local_vc, local_schema_ver)
+
+            # Apply safe pending schema migrations received during handshake
+            if hasattr(self.transport, "get_pending_migrations") and hasattr(
+                self.transport, "are_migrations_safe"
+            ):
+                pending_migrations = self.transport.get_pending_migrations()
+                if pending_migrations and self.transport.are_migrations_safe():
+                    await self._run_in_executor(
+                        lambda: self.engine.apply_remote_migrations(pending_migrations)
+                    )
             
             # 3. Pull (Receive ops from remote)
             ops_to_apply = await self.transport.receive_operations()
             if ops_to_apply:
                 logger.info(f"Received {len(ops_to_apply)} operations")
-                
-                # Apply in DB
-                # engine.apply_batch requires source_device_id. 
-                # We assume transport knows it or we get it from ops.
-                # Use a placeholder or extract from ops if possible.
-                # Actually transport should probably return source info.
-                # For now, use the first op's device_id or a default from transport config.
-                # HTTPTransport stores device_id but that's local.
-                # The server handshake returns device_id.
-                
-                # We'll rely on engine to handle it or transport to provide it.
-                # Let's fix HTTPTransport to expose remote device id if possible, or just pass a generic ID.
-                # apply_batch needs `source_device_id`.
-                
-                # Hack: Use a fixed ID or assume transport gives it. 
-                # Better: HTTPTransport should expose `remote_device_id` after handshake.
-                # I'll check HTTPTransport code. It sets `_remote_vc`. It doesn't seem to store remote device ID.
-                # I should update HTTPTransport to store it.
-                
-                # For now, let's just apply.
-                import uuid
-                source_id = uuid.uuid4().bytes # Placeholder if unknown
-                
+
+                raw_remote_id = getattr(self.transport, "_remote_device_id", None)
+                source_id = None
+                if isinstance(raw_remote_id, str):
+                    try:
+                        candidate = bytes.fromhex(raw_remote_id)
+                        if len(candidate) == 16:
+                            source_id = candidate
+                    except ValueError:
+                        source_id = None
+                if source_id is None:
+                    source_id = ops_to_apply[0].device_id
+
                 await self._run_in_executor(
                     lambda: self.engine.apply_batch(ops_to_apply, source_device_id=source_id)
                 )

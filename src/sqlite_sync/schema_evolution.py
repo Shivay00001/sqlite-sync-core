@@ -8,6 +8,7 @@ Provides:
 - Safe schema changes during sync
 """
 
+import re
 import sqlite3
 import json
 import time
@@ -16,7 +17,52 @@ from dataclasses import dataclass
 from typing import Any
 from enum import Enum
 
+from sqlite_sync.config import RESERVED_TABLE_NAMES
 from sqlite_sync.errors import SchemaError
+
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_ALLOWED_TYPES = {"TEXT", "INTEGER", "REAL", "BLOB", "NUMERIC"}
+_COLUMN_DEF_RE = re.compile(
+    r"^(TEXT|INTEGER|REAL|BLOB|NUMERIC)"
+    r"(\s+DEFAULT\s+(?:'(?:''|[^'])*'|-?\d+(?:\.\d+)?|NULL))?$",
+    re.IGNORECASE,
+)
+
+
+def _validate_schema_ident(name: str, kind: str) -> str:
+    if not isinstance(name, str) or not _IDENT_RE.match(name):
+        raise SchemaError(f"Invalid SQL {kind}: {name!r}")
+    if kind == "table_name":
+        lowered = name.lower()
+        if lowered in RESERVED_TABLE_NAMES or lowered.startswith(("sqlite_", "sync_")):
+            raise SchemaError(f"Schema migration forbidden on reserved table: {name}")
+    return name
+
+
+def _format_default_clause(default_value: Any) -> str:
+    if default_value is None:
+        return ""
+    if isinstance(default_value, bool):
+        return f" DEFAULT {1 if default_value else 0}"
+    if isinstance(default_value, (int, float)):
+        return f" DEFAULT {default_value}"
+    if isinstance(default_value, str):
+        escaped = default_value.replace("'", "''")
+        return f" DEFAULT '{escaped}'"
+    raise SchemaError(f"Unsupported default value type: {type(default_value).__name__}")
+
+
+def _validate_create_table_sql(sql: str, table_name: str) -> str:
+    stripped = sql.strip().rstrip(";").strip()
+    if ";" in stripped or "--" in stripped or "/*" in stripped:
+        raise SchemaError("Unsafe multi-statement or commented SQL rejected")
+    if not re.match(
+        rf"^CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?\"?{re.escape(table_name)}\"?\s*\(",
+        stripped,
+        re.IGNORECASE,
+    ):
+        raise SchemaError(f"Invalid CREATE TABLE DDL for table '{table_name}'")
+    return stripped
 
 
 class MigrationType(Enum):
@@ -142,18 +188,21 @@ class SchemaManager:
         
         This is the safe way to evolve schema during sync.
         """
+        _validate_schema_ident(table_name, "table_name")
+        _validate_schema_ident(column_name, "column_name")
+        normalized_type = column_type.strip().upper()
+        if normalized_type not in _ALLOWED_TYPES:
+            raise SchemaError(
+                f"Unsupported column type '{column_type}'. Allowed: {sorted(_ALLOWED_TYPES)}"
+            )
+
         current_version = self.get_current_version()
         new_version = current_version + 1
         
-        # Build SQL
-        default_clause = ""
-        if default_value is not None:
-            if isinstance(default_value, str):
-                default_clause = f" DEFAULT '{default_value}'"
-            else:
-                default_clause = f" DEFAULT {default_value}"
-        
-        sql_up = f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_type}{default_clause}"
+        # Build safely validated and quoted SQL
+        default_clause = _format_default_clause(default_value)
+        col_def = f"{normalized_type}{default_clause}"
+        sql_up = f'ALTER TABLE "{table_name}" ADD COLUMN "{column_name}" {col_def}'
         sql_down = f"-- Cannot drop column in SQLite: {column_name}"
         
         # Execute migration
@@ -174,7 +223,7 @@ class SchemaManager:
             (
                 migration_id, current_version, new_version,
                 MigrationType.ADD_COLUMN.value, table_name, column_name,
-                f"{column_type}{default_clause}", sql_up, sql_down,
+                col_def, sql_up, sql_down,
                 now, now
             )
         )
@@ -189,7 +238,7 @@ class SchemaManager:
             migration_type=MigrationType.ADD_COLUMN,
             table_name=table_name,
             column_name=column_name,
-            column_definition=f"{column_type}{default_clause}",
+            column_definition=col_def,
             created_at=now,
             applied_at=now
         )
@@ -349,10 +398,24 @@ class SchemaManager:
                     f"for table {m_data['table_name']}"
                 )
             
-            sql_up = m_data.get("sql_up")
-            if not sql_up:
-                errors.append(f"No SQL for migration {m_data['migration_id']}")
-                continue
+            # Reconstruct / strictly validate SQL (never blindly execute remote sql_up)
+            table_name = _validate_schema_ident(m_data.get("table_name", ""), "table_name")
+            m_type = m_data["migration_type"]
+
+            if m_type == MigrationType.ADD_COLUMN.value:
+                col_name = _validate_schema_ident(m_data.get("column_name", ""), "column_name")
+                col_def = (m_data.get("column_definition") or "").strip()
+                if not _COLUMN_DEF_RE.match(col_def):
+                    raise SchemaError(f"Invalid or unsafe column definition: {col_def!r}")
+                sql_up = f'ALTER TABLE "{table_name}" ADD COLUMN "{col_name}" {col_def}'
+            elif m_type == MigrationType.ADD_TABLE.value:
+                raw_sql = m_data.get("sql_up")
+                if not raw_sql:
+                    errors.append(f"No SQL for migration {m_data['migration_id']}")
+                    continue
+                sql_up = _validate_create_table_sql(raw_sql, table_name)
+            else:
+                raise SchemaError(f"Unsupported remote migration type: {m_type}")
             
             try:
                 # Execute migration

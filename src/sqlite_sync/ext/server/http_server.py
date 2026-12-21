@@ -352,12 +352,8 @@ class SyncServer:
         operations: list[dict]
     ) -> dict:
         """Receive operations from a device."""
-        print(f"DEBUG: SyncServer.push_operations called with {len(operations)} ops from {source_device_id}")
         if self._p2p_mode and self._p2p_engine:
             # P2P Mode: Apply directly to local engine
-            print(f"DEBUG: push_operations: P2P mode active")
-            print(f"DEBUG: push_operations: P2P mode active. Ops count: {len(operations)}")
-            # Convert dict ops to SyncOperation objects
             from sqlite_sync.log.operations import SyncOperation
             # We need a helper to deserialize. 
             # Ideally HTTPTransport logic should be shared, but for now we manually reconstruct or import.
@@ -383,19 +379,15 @@ class SyncServer:
                         new_values=bytes.fromhex(op_data["new_values"]) if op_data.get("new_values") else None,
                         schema_version=op_data.get("schema_version", 1),
                         created_at=op_data["created_at"],
-                        hlc=op_data.get("hlc"),
+                        hlc=op_data.get("hlc") or "0:0:",
                         is_local=False,
                         applied_at=None
                     ))
             except Exception as e:
-                print(f"DEBUG: SyncOperation conversion failed: {e}")
-                import traceback
-                traceback.print_exc()
+                logger.error(f"SyncOperation conversion failed: {e}")
                 raise
             
-            print(f"DEBUG: calling apply_batch with {len(sync_ops)} ops")
             result = self._p2p_engine.apply_batch(sync_ops, bytes.fromhex(source_device_id))
-            print(f"DEBUG: apply_batch returned: applied={result.applied_count}")
             
             return {
                 "status": "ok",

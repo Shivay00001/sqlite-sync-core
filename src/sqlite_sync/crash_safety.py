@@ -147,8 +147,9 @@ class CrashSafeExecutor:
                 engine.apply_operation(op1)
                 engine.apply_operation(op2)
         """
-        # Create savepoint
-        savepoint_name = f"sp_{int(time.time() * 1000)}"
+        # Create unique savepoint (safe for nested / same-ms calls)
+        import uuid
+        savepoint_name = f"sp_{uuid.uuid4().hex[:12]}"
         self._conn.execute(f"SAVEPOINT {savepoint_name}")
         
         try:
