@@ -1,14 +1,7 @@
-# syntax=docker/dockerfile:1
-
 # =============================================================================
 # Stage 1: Build pure-Rust core primitive binary + C-ABI cdylib (sqlite-sync-rs)
 # =============================================================================
-FROM rust:1.83-slim AS rust-builder
-
-# rust:*-slim omits the C toolchain required to link binaries and cdylibs
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends gcc libc6-dev \
-    && rm -rf /var/lib/apt/lists/*
+FROM rust:1.85-bookworm AS rust-builder
 
 WORKDIR /build/rust/sqlite-sync-rs
 COPY rust/sqlite-sync-rs/Cargo.toml ./

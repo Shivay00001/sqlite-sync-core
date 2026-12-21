@@ -38,8 +38,14 @@ jobs:
     - name: Run tests with coverage
       env:
         SQLITE_SYNC_REQUIRE_RUST: "1"
+      shell: bash
       run: |
-        pytest tests/ -v --cov=sqlite_sync --cov-report=xml --cov-report=term
+        set -o pipefail
+        if ! pytest tests/ -v --cov=sqlite_sync --cov-report=xml --cov-report=term 2>&1 | tee pytest_ci.log; then
+          summary=$(grep -E "^(FAILED|ERROR) " pytest_ci.log | head -n 5 | tr '\n' '; ' || true)
+          echo "::error::pytest failed: ${summary:-check logs}"
+          exit 1
+        fi
     
     - name: Run enterprise tests
       run: |
@@ -119,7 +125,14 @@ jobs:
     steps:
     - uses: actions/checkout@v4
     - name: Build Docker image
-      run: docker build -t sqlite-sync-core:ci .
+      shell: bash
+      run: |
+        set -o pipefail
+        if ! docker build --progress=plain -t sqlite-sync-core:ci . 2>&1 | tee docker_ci.log; then
+          tail_msg=$(tail -n 6 docker_ci.log | tr '\n' ' ' | cut -c1-400 || true)
+          echo "::error::docker build failed: ${tail_msg}"
+          exit 1
+        fi
     - name: Smoke test Rust binary and in-process cdylib inside container
       run: |
         docker run --rm sqlite-sync-core:ci sqlite-sync-rs self-test
