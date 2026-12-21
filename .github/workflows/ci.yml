@@ -22,6 +22,13 @@ jobs:
       uses: actions/setup-python@v5
       with:
         python-version: ${{ matrix.python-version }}
+
+    - name: Set up Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Build Rust cdylib and CLI
+      working-directory: rust/sqlite-sync-rs
+      run: cargo build --release
     
     - name: Install dependencies
       run: |
@@ -29,6 +36,8 @@ jobs:
         pip install -e ".[dev,all]"
     
     - name: Run tests with coverage
+      env:
+        SQLITE_SYNC_REQUIRE_RUST: "1"
       run: |
         pytest tests/ -v --cov=sqlite_sync --cov-report=xml --cov-report=term
     

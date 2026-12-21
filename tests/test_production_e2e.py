@@ -37,6 +37,10 @@ def _free_port() -> int:
 
 class TestRustCdylibInProcess:
     def test_cdylib_mode_large_batch_parity_and_fallback(self, monkeypatch):
+        if not rust_backend.find_rust_library():
+            if os.environ.get("SQLITE_SYNC_REQUIRE_RUST") == "1":
+                pytest.fail("Expected compiled Rust cdylib (SQLITE_SYNC_REQUIRE_RUST=1)")
+            pytest.skip("Rust cdylib not built in this environment")
         assert rust_backend.get_backend_mode() == "cdylib"
         info = rust_backend.rust_self_test()
         assert info is not None and info["status"] == "ok" and info["mode"] == "cdylib"

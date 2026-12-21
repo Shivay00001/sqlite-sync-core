@@ -8,8 +8,16 @@ jobs:
     steps:
       - uses: actions/checkout@v3
       - name: Trigger Render Deploy
+        if: ${{ env.HAS_RENDER_SECRET == 'true' }}
         uses: sws2apps/render-deployment@main
         with:
           serviceId: ${{ secrets.RENDER_SERVICE_ID }}
           apiKey: ${{ secrets.RENDER_API_KEY }}
           multipleDeployment: false
+        env:
+          HAS_RENDER_SECRET: ${{ secrets.RENDER_SERVICE_ID != '' && secrets.RENDER_API_KEY != '' }}
+      - name: Skip notice when Render secrets are unset
+        if: ${{ env.HAS_RENDER_SECRET != 'true' }}
+        run: echo "Render secrets (RENDER_SERVICE_ID / RENDER_API_KEY) not configured; skipping deploy."
+        env:
+          HAS_RENDER_SECRET: ${{ secrets.RENDER_SERVICE_ID != '' && secrets.RENDER_API_KEY != '' }}

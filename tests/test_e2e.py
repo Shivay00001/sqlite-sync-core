@@ -468,6 +468,10 @@ class TestRustBackendIntegration:
         from sqlite_sync import is_rust_available, rust_backend
         from sqlite_sync.utils.hashing import sha256_operations
 
+        if not is_rust_available():
+            if os.environ.get("SQLITE_SYNC_REQUIRE_RUST") == "1":
+                pytest.fail("Expected compiled Rust backend (SQLITE_SYNC_REQUIRE_RUST=1)")
+            pytest.skip("Rust backend not built in this environment")
         assert is_rust_available() is True
         st = rust_backend.rust_self_test()
         assert st is not None and st["status"] == "ok"

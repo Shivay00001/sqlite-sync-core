@@ -112,14 +112,15 @@ def find_rust_binary() -> str | None:
     if env_bin:
         return env_bin if (os.path.isfile(env_bin) and os.access(env_bin, os.X_OK)) else None
 
-    path_bin = shutil.which("sqlite-sync-rs")
+    bin_name = "sqlite-sync-rs.exe" if sys.platform == "win32" else "sqlite-sync-rs"
+    path_bin = shutil.which(bin_name) or shutil.which("sqlite-sync-rs")
     if path_bin:
         return path_bin
 
     repo_root = Path(__file__).resolve().parents[2]
     for profile in ("release", "debug"):
-        candidate = repo_root / "rust" / "sqlite-sync-rs" / "target" / profile / "sqlite-sync-rs"
-        if candidate.is_file() and os.access(candidate, os.X_OK):
+        candidate = repo_root / "rust" / "sqlite-sync-rs" / "target" / profile / bin_name
+        if candidate.is_file() and (sys.platform == "win32" or os.access(candidate, os.X_OK)):
             return str(candidate)
 
     return None

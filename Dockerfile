@@ -1,9 +1,14 @@
 # syntax=docker/dockerfile:1
 
 # =============================================================================
-# Stage 1: Build pure-Rust core primitive binary (sqlite-sync-rs)
+# Stage 1: Build pure-Rust core primitive binary + C-ABI cdylib (sqlite-sync-rs)
 # =============================================================================
 FROM rust:1.83-slim AS rust-builder
+
+# rust:*-slim omits the C toolchain required to link binaries and cdylibs
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends gcc libc6-dev \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build/rust/sqlite-sync-rs
 COPY rust/sqlite-sync-rs/Cargo.toml ./
@@ -38,6 +43,7 @@ RUN pip install --upgrade pip && pip install ".[server]"
 # Copy compiled Rust core binary AND in-process cdylib shared library from stage 1
 COPY --from=rust-builder /build/rust/sqlite-sync-rs/target/release/sqlite-sync-rs /usr/local/bin/sqlite-sync-rs
 COPY --from=rust-builder /build/rust/sqlite-sync-rs/target/release/libsqlite_sync_rs.so /usr/local/lib/libsqlite_sync_rs.so
+RUN ldconfig || true
 
 USER sync
 
