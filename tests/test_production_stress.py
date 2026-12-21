@@ -367,6 +367,7 @@ class TestProductionAuthRBACAndLimits:
                 )
             finally:
                 flask_app.sync_server.close()
+                assert flask_app.sync_server._pool._all_connections == []
 
     def test_http_transport_api_key_auth_and_rbac(self):
         """Real HTTPTransport with api_key/ssk_ auto-detection against live uvicorn + AuthManager."""

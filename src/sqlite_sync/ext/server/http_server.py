@@ -99,6 +99,7 @@ class ConnectionPool:
         self._db_path = db_path
         self._pool_size = pool_size
         self._connections: list[sqlite3.Connection] = []
+        self._all_connections: list[sqlite3.Connection] = []
         self._lock = threading.Lock()
         self._local = threading.local()
         self._initialize_db()
@@ -124,6 +125,7 @@ class ConnectionPool:
                 conn.row_factory = sqlite3.Row
                 conn.execute("PRAGMA journal_mode=WAL")
                 conn.execute("PRAGMA synchronous=NORMAL")
+                self._all_connections.append(conn)
         
         self._local.conn = conn
         return conn
@@ -140,11 +142,17 @@ class ConnectionPool:
             self._local.conn = None
     
     def close_all(self) -> None:
-        """Close all connections in pool."""
+        """Close all connections created by the pool (including thread-local ones)."""
         with self._lock:
-            for conn in self._connections:
-                conn.close()
+            for conn in self._all_connections:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            self._all_connections.clear()
             self._connections.clear()
+            if hasattr(self._local, 'conn'):
+                self._local.conn = None
 
 
 # =============================================================================
