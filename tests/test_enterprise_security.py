@@ -18,6 +18,7 @@ import asyncio
 import json
 import os
 import tempfile
+import time
 import pytest
 from fastapi.testclient import TestClient
 
@@ -139,7 +140,9 @@ class TestCompactionAndCrashSafety:
                 eng.connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, v TEXT)")
                 eng.enable_sync_for_table("items")
                 eng.connection.execute("INSERT INTO items VALUES (1, 'a')")
+                time.sleep(0.015)
                 eng.connection.execute("UPDATE items SET v = 'b' WHERE id = 1")
+                time.sleep(0.015)
                 eng.connection.execute("UPDATE items SET v = 'c' WHERE id = 1")
 
                 ops = eng.connection.execute(

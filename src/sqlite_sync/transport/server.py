@@ -336,8 +336,13 @@ async def readiness_check(engine: SyncEngine = Depends(get_engine)):
 @app.get("/sync/metrics")
 async def metrics_endpoint():
     """Prometheus text exposition endpoint."""
+    body = get_registry().export_prometheus().strip()
+    if not body:
+        body = "# HELP sqlite_sync_up 1 if the sync server is running.\n# TYPE sqlite_sync_up gauge\nsqlite_sync_up 1"
+    elif "sqlite_sync_up" not in body:
+        body = f"# HELP sqlite_sync_up 1 if the sync server is running.\n# TYPE sqlite_sync_up gauge\nsqlite_sync_up 1\n{body}"
     return PlainTextResponse(
-        content=get_registry().export_prometheus(),
+        content=body + "\n",
         media_type="text/plain; version=0.0.4; charset=utf-8",
     )
 
@@ -997,8 +1002,13 @@ def create_node_app(
 
     @node_app.get("/sync/metrics")
     async def _metrics():
+        body = get_registry().export_prometheus().strip()
+        if not body:
+            body = "# HELP sqlite_sync_up 1 if the sync node is running.\n# TYPE sqlite_sync_up gauge\nsqlite_sync_up 1"
+        elif "sqlite_sync_up" not in body:
+            body = f"# HELP sqlite_sync_up 1 if the sync node is running.\n# TYPE sqlite_sync_up gauge\nsqlite_sync_up 1\n{body}"
         return PlainTextResponse(
-            content=get_registry().export_prometheus(),
+            content=body + "\n",
             media_type="text/plain; version=0.0.4; charset=utf-8",
         )
 

@@ -24,9 +24,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Create non-root runtime user and persistent data directory
-RUN groupadd --system sync && useradd --system --gid sync --home /app sync \
-    && mkdir -p /data && chown -R sync:sync /data /app
+# Create non-root runtime user ('sync' already exists as a Debian system account)
+RUN groupadd --system sqlitesync && useradd --system --gid sqlitesync --home /app sqlitesync \
+    && mkdir -p /data && chown -R sqlitesync:sqlitesync /data /app
 
 # Copy package metadata and source, install sqlite-sync-core
 COPY pyproject.toml README.md LICENSE ./
@@ -38,7 +38,7 @@ COPY --from=rust-builder /build/rust/sqlite-sync-rs/target/release/sqlite-sync-r
 COPY --from=rust-builder /build/rust/sqlite-sync-rs/target/release/libsqlite_sync_rs.so /usr/local/lib/libsqlite_sync_rs.so
 RUN ldconfig || true
 
-USER sync
+USER sqlitesync
 
 VOLUME ["/data"]
 EXPOSE 8000
