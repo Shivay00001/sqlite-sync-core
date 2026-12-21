@@ -74,6 +74,41 @@ def _apply_insert(conn: sqlite3.Connection, op: SyncOperation) -> None:
         ) from e
 
 
+def _get_pk_columns(
+    conn: sqlite3.Connection,
+    table_name: str,
+    fallback_keys: list[str],
+    pk_len: int = 1,
+) -> list[str]:
+    """Query SQLite schema for primary key columns ordered by PK ordinal."""
+    cursor = conn.execute(f"PRAGMA table_info({table_name})")
+    columns_info = cursor.fetchall()
+    pk_entries = [(info[5], info[1]) for info in columns_info if info[5] > 0]
+    pk_entries.sort(key=lambda item: item[0])
+    if pk_entries:
+        return [col for _, col in pk_entries]
+    logger.warning("No PK found for %s, falling back to first column(s)", table_name)
+    return fallback_keys[:pk_len]
+
+
+def _build_pk_where(
+    conn: sqlite3.Connection,
+    table_name: str,
+    pk_value: Any,
+    fallback_keys: list[str],
+) -> tuple[str, list[Any]]:
+    """Build parameterized WHERE clause targeting the table's real PK columns."""
+    if isinstance(pk_value, (list, tuple)):
+        pk_columns = _get_pk_columns(conn, table_name, fallback_keys, len(pk_value))
+        where_clause = " AND ".join(f"{col} = ?" for col in pk_columns)
+        where_values = list(pk_value)
+    else:
+        pk_columns = _get_pk_columns(conn, table_name, fallback_keys, 1)
+        where_clause = f"{pk_columns[0]} = ?"
+        where_values = [pk_value]
+    return where_clause, where_values
+
+
 def _apply_update(conn: sqlite3.Connection, op: SyncOperation) -> None:
     """Apply UPDATE operation."""
     if op.new_values is None:
@@ -104,19 +139,9 @@ def _apply_update(conn: sqlite3.Connection, op: SyncOperation) -> None:
         set_values.append(val)
     
     set_clause = ", ".join(set_parts)
-    
-    # Primary key handling
-    if isinstance(pk_value, (list, tuple)):
-        # For simplicity, we assume primary keys are the first columns in values_dict
-        pk_columns = list(values_dict.keys())[:len(pk_value)]
-        where_parts = [f"{col} = ?" for col in pk_columns]
-        where_clause = " AND ".join(where_parts)
-        where_values = list(pk_value)
-    else:
-        # First column is assumed to be PK
-        pk_column = list(values_dict.keys())[0]
-        where_clause = f"{pk_column} = ?"
-        where_values = [pk_value]
+    where_clause, where_values = _build_pk_where(
+        conn, op.table_name, pk_value, list(values_dict.keys())
+    )
     
     sql = f"UPDATE {op.table_name} SET {set_clause} WHERE {where_clause}"
     
@@ -142,17 +167,9 @@ def _apply_delete(conn: sqlite3.Connection, op: SyncOperation) -> None:
     
     old_dict = unpack_dict(op.old_values)
     pk_value = unpack_primary_key(op.row_pk)
-    
-    # Primary key handling
-    if isinstance(pk_value, (list, tuple)):
-        pk_columns = list(old_dict.keys())[:len(pk_value)]
-        where_parts = [f"{col} = ?" for col in pk_columns]
-        where_clause = " AND ".join(where_parts)
-        where_values = list(pk_value)
-    else:
-        pk_column = list(old_dict.keys())[0]
-        where_clause = f"{pk_column} = ?"
-        where_values = [pk_value]
+    where_clause, where_values = _build_pk_where(
+        conn, op.table_name, pk_value, list(old_dict.keys())
+    )
     
     sql = f"DELETE FROM {op.table_name} WHERE {where_clause}"
     

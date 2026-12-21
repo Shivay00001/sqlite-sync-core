@@ -49,7 +49,7 @@ BEGIN
         sync_hlc_now((SELECT value FROM sync_metadata WHERE key = 'device_id')),
         '{table_name}',
         'INSERT',
-        sync_pack_pk({pk_expression_new}),
+        {pk_expression_new},
         NULL,
         sync_pack_values(json_object({column_pairs_new})),
         CAST((SELECT value FROM sync_metadata WHERE key = 'schema_version') AS INTEGER),
@@ -104,7 +104,7 @@ BEGIN
         sync_hlc_now((SELECT value FROM sync_metadata WHERE key = 'device_id')),
         '{table_name}',
         'UPDATE',
-        sync_pack_pk({pk_expression_new}),
+        {pk_expression_new},
         sync_pack_values(json_object({column_pairs_old})),
         sync_pack_values(json_object({column_pairs_new})),
         CAST((SELECT value FROM sync_metadata WHERE key = 'schema_version') AS INTEGER),
@@ -159,7 +159,7 @@ BEGIN
         sync_hlc_now((SELECT value FROM sync_metadata WHERE key = 'device_id')),
         '{table_name}',
         'DELETE',
-        sync_pack_pk({pk_expression_old}),
+        {pk_expression_old},
         sync_pack_values(json_object({column_pairs_old})),
         NULL,
         CAST((SELECT value FROM sync_metadata WHERE key = 'schema_version') AS INTEGER),
@@ -219,12 +219,12 @@ def install_triggers_for_table(conn: sqlite3.Connection, table_name: str) -> Non
     
     # Build primary key expression
     if len(pk_columns) == 1:
-        pk_expression_new = f"NEW.{pk_columns[0]}"
-        pk_expression_old = f"OLD.{pk_columns[0]}"
+        pk_expression_new = f"sync_pack_pk(NEW.{pk_columns[0]})"
+        pk_expression_old = f"sync_pack_pk(OLD.{pk_columns[0]})"
     else:
-        # Composite key - pack as JSON array
-        pk_expression_new = "json_array(" + ", ".join(f"NEW.{pk}" for pk in pk_columns) + ")"
-        pk_expression_old = "json_array(" + ", ".join(f"OLD.{pk}" for pk in pk_columns) + ")"
+        # Composite key - pack native SQLite column values as MessagePack array
+        pk_expression_new = "sync_pack_pk_composite(" + ", ".join(f"NEW.{pk}" for pk in pk_columns) + ")"
+        pk_expression_old = "sync_pack_pk_composite(" + ", ".join(f"OLD.{pk}" for pk in pk_columns) + ")"
     
     # Generate and execute triggers
     try:
@@ -325,16 +325,18 @@ def _get_table_info(
         rows = cursor.fetchall()
         
         columns = []
-        pk_columns = []
+        pk_entries: list[tuple[int, str]] = []
         
         for row in rows:
             col_name = row[1]
-            is_pk = row[5] > 0  # pk column in PRAGMA table_info
+            pk_pos = row[5]  # 1-based ordinal position in primary key (0 if not PK)
             
             columns.append(col_name)
-            if is_pk:
-                pk_columns.append(col_name)
+            if pk_pos > 0:
+                pk_entries.append((pk_pos, col_name))
         
+        pk_entries.sort(key=lambda item: item[0])
+        pk_columns = [col_name for _, col_name in pk_entries]
         return columns, pk_columns
         
     except sqlite3.Error:

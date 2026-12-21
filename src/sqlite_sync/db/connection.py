@@ -116,6 +116,12 @@ def _register_functions(conn: sqlite3.Connection) -> None:
 
     conn.create_function("sync_pack_pk", 1, _pack_pk)
 
+    # sync_pack_pk_composite(pk1, pk2, ...) -> BLOB
+    def _pack_pk_composite(*values: Any) -> bytes:
+        return pack_primary_key(list(values))
+
+    conn.create_function("sync_pack_pk_composite", -1, _pack_pk_composite)
+
     # sync_pack_values(json_str TEXT) -> BLOB
     def _pack_values(json_str: Any) -> bytes:
         if not json_str: return b""
@@ -126,6 +132,10 @@ def _register_functions(conn: sqlite3.Connection) -> None:
 
     # sync_hlc_now(node_id TEXT) -> TEXT
     def _hlc_now_placeholder(node_id: Any) -> str:
+        if isinstance(node_id, memoryview):
+            node_id = bytes(node_id).hex()
+        elif isinstance(node_id, bytes):
+            node_id = node_id.hex()
         return f"{int(time.time() * 1000)}:0:{node_id}"
 
     conn.create_function("sync_hlc_now", 1, _hlc_now_placeholder)

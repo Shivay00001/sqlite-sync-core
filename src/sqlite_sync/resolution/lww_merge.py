@@ -47,12 +47,9 @@ def get_merged_state(
         r_hlc = HLC.unpack(remote_op.hlc)
         return r_new if r_hlc > l_hlc else l_new
         
-    import sys
     # 2. Identify changes
     l_changes = _get_changes(l_new, l_old)
     r_changes = _get_changes(r_new, r_old)
-    
-    print(f"DEBUG MERGE:\n L_changes: {l_changes}\n R_changes: {r_changes}\n")
     
     # 3. Merge
     merged = l_new.copy()

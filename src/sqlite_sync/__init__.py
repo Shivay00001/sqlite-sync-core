@@ -15,7 +15,7 @@ from sqlite_sync.errors import (
 )
 
 # Core
-__version__ = "0.7.0"
+__version__ = "0.7.1"
 __all__ = [
     # Core
     "SyncEngine",
@@ -115,3 +115,7 @@ try:
     __all__.extend(["SecurityManager", "DeviceIdentity"])
 except ImportError:
     pass
+
+# Optional Rust backend bridge (auto-discovers sqlite-sync-rs binary with Python fallback)
+from sqlite_sync.rust_backend import is_rust_available
+__all__.append("is_rust_available")

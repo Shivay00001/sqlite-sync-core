@@ -1,0 +1,14 @@
+[package]
+name = "sqlite-sync-rs"
+version = "0.7.1"
+edition = "2021"
+description = "Rust core primitives for sqlite-sync-core (HLC, VectorClock, UUIDv7, SHA-256 bundle hashing, deterministic ordering, LWW merge)"
+license = "AGPL-3.0-only"
+
+[[bin]]
+name = "sqlite-sync-rs"
+path = "src/main.rs"
+
+[lib]
+name = "sqlite_sync_rs"
+path = "src/lib.rs"

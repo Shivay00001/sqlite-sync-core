@@ -1,9 +1,58 @@
-version: '3.8'
 services:
-  app:
-    build: .
+  sync-node-a:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: sqlite-sync-node-a
     ports:
-      - "8106:8000"
+      - "${NODE_A_PORT:-8000}:8000"
     environment:
-      - PYTHONUNBUFFERED=1
+      SQLITE_SYNC_DB_PATH: /data/node_a.db
+      SQLITE_SYNC_NONCE_DB_PATH: /data/node_a_nonces.db
+      SQLITE_SYNC_SERVER_ID: "${NODE_A_SERVER_ID:-0000000000000000000000000000000a}"
+      SQLITE_SYNC_SIGNING_SECRET: "${SQLITE_SYNC_SIGNING_SECRET:-change-me-in-production}"
+      SQLITE_SYNC_PORT: "8000"
+    volumes:
+      - node_a_data:/data
+    networks:
+      - sync_net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/sync/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
     restart: unless-stopped
+
+  sync-node-b:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: sqlite-sync-node-b
+    ports:
+      - "${NODE_B_PORT:-8001}:8000"
+    environment:
+      SQLITE_SYNC_DB_PATH: /data/node_b.db
+      SQLITE_SYNC_NONCE_DB_PATH: /data/node_b_nonces.db
+      SQLITE_SYNC_SERVER_ID: "${NODE_B_SERVER_ID:-0000000000000000000000000000000b}"
+      SQLITE_SYNC_SIGNING_SECRET: "${SQLITE_SYNC_SIGNING_SECRET:-change-me-in-production}"
+      SQLITE_SYNC_PORT: "8000"
+    volumes:
+      - node_b_data:/data
+    networks:
+      - sync_net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/sync/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    restart: unless-stopped
+
+volumes:
+  node_a_data:
+  node_b_data:
+
+networks:
+  sync_net:
+    driver: bridge

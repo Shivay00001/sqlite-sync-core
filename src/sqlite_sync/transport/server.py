@@ -1,6 +1,7 @@
 import os
 import logging
 import time
+from contextlib import asynccontextmanager
 from typing import List, Optional, Dict, Any
 from fastapi import FastAPI, HTTPException, Depends, Header, Request, status, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
@@ -37,7 +38,21 @@ NONCE_DB_PATH = os.environ.get("SQLITE_SYNC_NONCE_DB_PATH", "sync_nonces.db")
 SIGNING_SECRET = os.environ.get("SQLITE_SYNC_SIGNING_SECRET", "change-me-in-production")
 SERVER_DEVICE_ID = os.environ.get("SQLITE_SYNC_SERVER_ID", "server-001").encode()
 
-app = FastAPI(title="SQLite Sync Server")
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    logger.info(f"Starting Sync Server with DB: {DB_PATH}")
+    try:
+        with SyncEngine(DB_PATH) as engine:
+            engine.initialize()
+    except Exception as e:
+        logger.error(f"Startup initialization failed: {e}")
+    try:
+        yield
+    finally:
+        security_manager.close()
+
+
+app = FastAPI(title="SQLite Sync Server", lifespan=lifespan)
 
 # Initialize Security Manager
 security_manager = SecurityManager(
@@ -125,20 +140,6 @@ async def general_exception_handler(request: Request, exc: Exception):
         content={"detail": "Internal Server Error"},
     )
 
-@app.on_event("startup")
-async def startup_event():
-    logger.info(f"Starting Sync Server with DB: {DB_PATH}")
-    # Initialize DB if needed - optional, but good for fail-fast
-    try:
-        with SyncEngine(DB_PATH) as engine:
-            engine.initialize()
-    except Exception as e:
-        logger.error(f"Startup initialization failed: {e}")
-
-@app.on_event("shutdown")
-async def shutdown_event():
-    security_manager.close()
-
 @app.get("/sync/health")
 async def health_check():
     return {"status": "ok", "service": "sqlite-sync"}
@@ -216,7 +217,7 @@ async def push_operations(request: PushRequest, engine: SyncEngine = Depends(get
                 new_values=bytes.fromhex(op_dict["new_values"]) if op_dict.get("new_values") else None,
                 schema_version=op_dict["schema_version"],
                 created_at=op_dict["created_at"],
-                hlc=bytes.fromhex(op_dict["hlc"]) if op_dict.get("hlc") else None,
+                hlc=op_dict.get("hlc") or "0:0:",
                 is_local=False,
                 applied_at=None
             )
@@ -262,7 +263,7 @@ async def pull_operations(request: PullRequest, engine: SyncEngine = Depends(get
                     "new_values": op.new_values.hex() if op.new_values else None,
                     "schema_version": op.schema_version,
                     "created_at": op.created_at,
-                    "hlc": op.hlc.hex() if op.hlc else None,
+                    "hlc": op.hlc if isinstance(op.hlc, str) else (op.hlc.hex() if op.hlc else None),
                 })
                 
             return {
@@ -318,7 +319,7 @@ def serialize_operation(op: SyncOperation) -> dict:
         "new_values": op.new_values.hex() if op.new_values else None,
         "schema_version": op.schema_version,
         "created_at": op.created_at,
-        "hlc": op.hlc.hex() if op.hlc else None,
+        "hlc": op.hlc if isinstance(op.hlc, str) else (op.hlc.hex() if op.hlc else None),
     }
 
 
@@ -336,7 +337,7 @@ def deserialize_operation(data: dict) -> SyncOperation:
         new_values=bytes.fromhex(data["new_values"]) if data.get("new_values") else None,
         schema_version=data["schema_version"],
         created_at=data["created_at"],
-        hlc=bytes.fromhex(data["hlc"]) if data.get("hlc") else None,
+        hlc=data.get("hlc") or "0:0:",
         is_local=False,
         applied_at=None
     )
@@ -423,7 +424,13 @@ async def websocket_sync(websocket: WebSocket):
                 ops = [deserialize_operation(op) for op in operations_data]
                 
                 with engine:
-                    source_device_id = bytes.fromhex(message.get("device_id", device_id or "0" * 32))
+                    raw_dev_id = message.get("device_id") or device_id or "0" * 32
+                    try:
+                        source_device_id = bytes.fromhex(raw_dev_id)
+                        if len(source_device_id) != 16:
+                            raise ValueError("device_id must be 16 bytes")
+                    except (ValueError, TypeError):
+                        source_device_id = b"\x00" * 16
                     result = engine.apply_batch(ops, source_device_id)
                     
                     await websocket.send_json({

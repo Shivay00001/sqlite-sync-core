@@ -67,7 +67,7 @@ def sync(
 ):
     """Run synchronization (one-off, interval, or daemon mode)."""
     engine = SyncEngine(db_path)
-    device_id = engine.device_id  # Ensure initialized
+    device_id = engine.initialize()  # Ensure initialized
     
     transport = HTTPTransport(peer_url, device_id, auth_token=auth_token)
     scheduler = SyncScheduler(engine, transport, interval_seconds=interval or 60.0)
@@ -416,7 +416,7 @@ def start(
     db_path: str = typer.Argument(..., help="Path to SQLite database"),
     name: Optional[str] = typer.Option(None, "--name", "-n", help="Device name for network discovery"),
     tables: Optional[list[str]] = typer.Option(None, "--table", "-t", help="Tables to enable sync for"),
-    host: str = typer.Option("0.0.0.0", "--host", "-h", help="Host to bind to"),
+    host: str = typer.Option("0.0.0.0", "--host", help="Host to bind to"),
     port: int = typer.Option(8000, "--port", "-p", help="Port to bind to"),
     auto_discover: bool = typer.Option(True, "--auto-discover/--no-discover", help="Enable P2P discovery"),
     sync_interval: float = typer.Option(30.0, "--interval", "-i", help="Sync interval in seconds"),
@@ -469,10 +469,9 @@ def start(
         
         # Enable sync for specified tables
         if tables:
-            with node.engine:
-                for table in tables:
-                    node.enable_sync_for_table(table)
-                    console.print(f"  [cyan]✓ Sync enabled for table: {table}[/cyan]")
+            for table in tables:
+                node.enable_sync_for_table(table)
+                console.print(f"  [cyan]✓ Sync enabled for table: {table}[/cyan]")
         
         console.print(f"\n[green]Node ready! Device ID: {node.device_id.hex()[:16]}...[/green]")
         console.print("[dim]Press Ctrl+C to stop[/dim]\n")
@@ -505,9 +504,6 @@ def start(
 
 def main():
     app()
-
-if __name__ == "__main__":
-    main()
 
 
 if __name__ == "__main__":

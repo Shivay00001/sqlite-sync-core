@@ -56,6 +56,7 @@ def generate_bundle(
         return None  # Nothing to send
     
     # Create bundle database
+    bundle_conn: sqlite3.Connection | None = None
     try:
         if os.path.exists(output_path):
             os.remove(output_path)
@@ -77,8 +78,8 @@ def generate_bundle(
             operations,
         )
         
-        # Calculate content hash
-        op_ids = [op[0] for op in operations]
+        # Calculate content hash (sorted by op_id to match validate.py ORDER BY op_id)
+        op_ids = sorted(op[0] for op in operations)
         content_hash = sha256_operations(op_ids)
         
         # Insert metadata
@@ -112,13 +113,15 @@ def generate_bundle(
         )
         
         bundle_conn.commit()
-        bundle_conn.close()
         
     except sqlite3.Error as e:
         raise DatabaseError(
             f"Failed to create bundle: {e}",
             operation="generate_bundle",
         ) from e
+    finally:
+        if bundle_conn is not None:
+            bundle_conn.close()
     
     # Update peer state
     _update_peer_sent_state(local_conn, peer_device_id)

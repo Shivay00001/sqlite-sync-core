@@ -179,7 +179,7 @@ class TestWebSocketParity:
             op_id=b"\x01" * 16,
             device_id=b"\x02" * 16,
             parent_op_id=None,
-            vector_clock={"device1": 1},
+            vector_clock=json.dumps({("02" * 16): 1}),
             table_name="users",
             op_type="INSERT",
             row_pk=b"\x03" * 16,
@@ -187,7 +187,7 @@ class TestWebSocketParity:
             new_values=b"\x04" * 10,
             schema_version=1,
             created_at=1000000,
-            hlc=b"\x05" * 12,
+            hlc=f"1000000:0:{'02' * 16}",
             is_local=False,
             applied_at=None
         )
@@ -302,7 +302,7 @@ class TestDaemonModeScheduler:
         async def _connect():
             return True
 
-        transport.connect = Mock(return_value=_connect())
+        transport.connect = Mock(side_effect=_connect)
         
         scheduler = SyncScheduler(engine, transport, interval_seconds=1.0)
         

@@ -65,7 +65,7 @@ def test_auth():
     """Test authentication module."""
     print("Testing auth...", end=" ")
     
-    from sqlite_sync.server.auth import (
+    from sqlite_sync.ext.server.auth import (
         AuthManager, DeviceRole, AuthResult, JWTManager
     )
     
@@ -179,7 +179,10 @@ def test_security_ed25519():
     print("Testing Ed25519 signing...", end=" ")
     
     try:
-        from sqlite_sync.security import AsymmetricSigner, DeviceKeyStore
+        from sqlite_sync.security import AsymmetricSigner, DeviceKeyStore, HAS_CRYPTO
+        if not HAS_CRYPTO:
+            print("SKIP (cryptography not installed)")
+            return
     except ImportError:
         print("SKIP (cryptography not installed)")
         return
@@ -267,7 +270,7 @@ def test_server_persistence():
     """Test production server with SQLite persistence."""
     print("Testing server persistence...", end=" ")
     
-    from sqlite_sync.server.http_server import SyncServer, ConnectionPool
+    from sqlite_sync.ext.server.http_server import SyncServer, ConnectionPool
     
     with tempfile.NamedTemporaryFile(suffix='.db', delete=False) as f:
         db_path = f.name
@@ -334,7 +337,7 @@ def test_rate_limiting():
     """Test rate limiting."""
     print("Testing rate limiting...", end=" ")
     
-    from sqlite_sync.server.http_server import RateLimiter, ConnectionPool
+    from sqlite_sync.ext.server.http_server import RateLimiter, ConnectionPool
     
     with tempfile.NamedTemporaryFile(suffix='.db', delete=False) as f:
         db_path = f.name

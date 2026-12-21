@@ -92,3 +92,7 @@ run_output*.txt
 verify_output*.txt
 results.txt
 trace.txt
+
+# Rust build artifacts
+rust/*/target/
+rust/target/

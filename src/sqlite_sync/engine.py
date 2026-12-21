@@ -189,13 +189,21 @@ class SyncEngine:
                         record_conflict(conn, op.table_name, op.row_pk, conflicting_op.op_id, op.op_id)
                         
                         if getattr(self._resolver, "auto_resolve", True):
-                            apply_operation_raw(conn, op.table_name, op.row_pk, merged_values)
+                            if merged_values:
+                                apply_operation_raw(conn, op.table_name, op.row_pk, merged_values)
+                            elif op.op_type == "DELETE" or conflicting_op.op_type == "DELETE":
+                                delete_op = op if op.op_type == "DELETE" else conflicting_op
+                                _apply_operation(conn, delete_op)
                             
                             conn.execute("UPDATE sync_conflicts SET resolved_at = ?, resolution_strategy = ? WHERE local_op_id = ? AND remote_op_id = ?",
                                         (int(time.time() * 1_000_000), self._resolver.name, conflicting_op.op_id, op.op_id))
                             
                             from sqlite_sync.hlc import HLC
-                            if self._clock: self._clock.update(HLC.unpack(op.hlc))
+                            if self._clock and op.hlc:
+                                try:
+                                    self._clock.update(HLC.unpack(op.hlc))
+                                except (ValueError, TypeError):
+                                    pass
                             applied_count += 1
                         
                         conflict_count += 1
@@ -213,7 +221,8 @@ class SyncEngine:
                         from sqlite_sync.hlc import HLC
                         try:
                             if self._clock: self._clock.update(HLC.unpack(op.hlc))
-                        except: pass
+                        except (ValueError, TypeError):
+                            pass
 
                     cvc = serialize_vector_clock(get_vector_clock(conn))
                     update_vector_clock(conn, parse_vector_clock(merge_vector_clocks(cvc, op.vector_clock)))
@@ -240,9 +249,11 @@ class SyncEngine:
             return ImportResult(metadata.bundle_id, metadata.source_device_id, metadata.op_count, 0, 0, 0, True)
         
         bundle_conn = sqlite3.connect(bundle_path)
-        bundle_cursor = bundle_conn.execute("SELECT * FROM bundle_operations ORDER BY created_at ASC")
-        bundle_ops = [operation_from_row(row) for row in bundle_cursor.fetchall()]
-        bundle_conn.close()
+        try:
+            bundle_cursor = bundle_conn.execute("SELECT * FROM bundle_operations ORDER BY created_at ASC")
+            bundle_ops = [operation_from_row(row) for row in bundle_cursor.fetchall()]
+        finally:
+            bundle_conn.close()
         
         if not bundle_ops:
             record_import(conn, metadata.bundle_id, metadata.content_hash, metadata.source_device_id, 0, 0, 0, 0)
@@ -255,11 +266,11 @@ class SyncEngine:
         return SchemaManager(self.connection).add_column(table_name, column_name, column_type, default_value)
 
     def compact_log(self, max_ops: int = 10000) -> Any:
-        from sqlite_sync.log.compaction import LogCompactor
+        from sqlite_sync.log_compaction import LogCompactor
         return LogCompactor(self.connection).compact_log(max_ops=max_ops)
 
     def create_snapshot(self) -> Any:
-        from sqlite_sync.log.compaction import LogCompactor
+        from sqlite_sync.log_compaction import LogCompactor
         return LogCompactor(self.connection).create_snapshot()
 
     def get_schema_version(self) -> int:
@@ -316,30 +327,40 @@ class SyncEngine:
         from sqlite_sync.import_apply.apply import apply_operation_raw
         
         conn = self.connection
-        with execute_in_transaction(conn, lambda c: None): # Check transaction
-            conflict = get_conflict_by_id(conn, cid_bytes)
+
+        def do_resolve(c: sqlite3.Connection) -> None:
+            conflict = get_conflict_by_id(c, cid_bytes)
             if not conflict:
                 raise ValueError(f"Conflict {conflict_id} not found")
-                
+
             if resolution == "local":
                 # Local wins, DB is already in local state (remote was not applied)
                 # Just mark resolved
-                mark_conflict_resolved(conn, cid_bytes, conflict.local_op_id)
-                
-            else: # remote
+                mark_conflict_resolved(c, cid_bytes, conflict.local_op_id)
+            else:  # remote
                 # Remote wins, apply remote op
-                remote_op = get_operation_by_id(conn, conflict.remote_op_id)
+                remote_op = get_operation_by_id(c, conflict.remote_op_id)
                 if not remote_op:
                     raise ValueError("Remote operation not found")
-                
-                from sqlite_sync.utils.msgpack_codec import unpack_dict
-                values = unpack_dict(remote_op.new_values) if remote_op.new_values else {}
-                apply_operation_raw(conn, remote_op.table_name, remote_op.row_pk, values)
-                mark_conflict_resolved(conn, cid_bytes, conflict.remote_op_id)
-                
+
+                set_sync_disabled(c, True)
+                try:
+                    if remote_op.op_type == "DELETE":
+                        _apply_operation(c, remote_op)
+                    else:
+                        from sqlite_sync.utils.msgpack_codec import unpack_dict
+                        values = unpack_dict(remote_op.new_values) if remote_op.new_values else {}
+                        apply_operation_raw(c, remote_op.table_name, remote_op.row_pk, values)
+                    mark_conflict_resolved(c, cid_bytes, conflict.remote_op_id)
+                finally:
+                    set_sync_disabled(c, False)
+
                 # Update clock if possible
                 if self._clock and remote_op.hlc:
                     from sqlite_sync.hlc import HLC
                     try:
                         self._clock.update(HLC.unpack(remote_op.hlc))
-                    except: pass
+                    except (ValueError, TypeError):
+                        pass
+
+        execute_in_transaction(conn, do_resolve)

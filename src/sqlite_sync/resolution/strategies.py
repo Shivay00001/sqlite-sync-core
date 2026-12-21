@@ -97,6 +97,10 @@ class LWWResolver:
         r_hlc = HLC.unpack(remote_op.hlc) if remote_op.hlc else HLC(0, 0, "")
         
         remote_wins = r_hlc > l_hlc
+
+        # Handle DELETE conflicts explicitly (winner takes row state)
+        if local_op.op_type == "DELETE" or remote_op.op_type == "DELETE":
+            return r_new if remote_wins else l_new
         
         if not self.field_level:
             # Row-level LWW: winner takes all

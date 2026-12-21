@@ -81,7 +81,7 @@ class LogCompactor:
     def get_log_stats(self) -> dict:
         """Get current operation log statistics."""
         cursor = self._conn.execute(
-            "SELECT COUNT(*), SUM(LENGTH(old_values) + LENGTH(new_values)) FROM sync_operations"
+            "SELECT COUNT(*), SUM(COALESCE(LENGTH(old_values), 0) + COALESCE(LENGTH(new_values), 0)) FROM sync_operations"
         )
         row = cursor.fetchone()
         
@@ -187,7 +187,8 @@ class LogCompactor:
             "SELECT value FROM sync_metadata WHERE key = 'vector_clock'"
         )
         row = cursor.fetchone()
-        vector_clock = row[0] if row else "{}"
+        raw_vc = row[0] if row else "{}"
+        vector_clock = raw_vc.decode("utf-8") if isinstance(raw_vc, (bytes, memoryview)) else raw_vc
         
         # Gather table data
         if table_names is None:

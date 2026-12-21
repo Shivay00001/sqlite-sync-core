@@ -1,52 +1,129 @@
-# Sqlite Sync Core
+# sqlite-sync-core
 
 Built by [VisionQuantech](https://visionquantech.com) — AI agents, apps & tools for small businesses.
 
-**A dependency-grade, local-first, offline-first SQLite synchronization primitive. Captures database changes as structured operations, packages them into self-contained bundles, and applies them deterministically across disconnected devices.
+A dependency-grade, local-first, offline-first SQLite synchronization primitive. Captures database changes as structured operations via atomic SQLite triggers, packages them into self-contained bundles, and applies them deterministically across disconnected devices.
 
-![Language](https://img.shields.io/badge/Language-Python-blue)
-![Status](https://img.shields.io/badge/Status-Active-success)
-![License](https://img.shields.io/badge/License-MIT-green)
+Includes both the **Python synchronization engine / server / CLI** and a pure-**Rust core primitives crate (`rust/sqlite-sync-rs`)** with matching wire formats, canonical JSON ordering, UUIDv7 layout, HLC packing, and SHA-256 bundle hashing.
 
-## 🚀 Overview
+![Python](https://img.shields.io/badge/Python-3.11%2B-blue)
+![Rust](https://img.shields.io/badge/Rust-2021%20edition-orange)
+![Docker](https://img.shields.io/badge/Docker-Multi--stage-2496ED)
+![License](https://img.shields.io/badge/License-AGPL--3.0-green)
 
-Welcome to the **Sqlite Sync Core** repository. This project is built to deliver a robust and scalable solution tailored to modern development standards.
+## Features
 
-## ✨ Features
+- **Atomic Change Capture**: SQLite triggers record `INSERT`, `UPDATE`, and `DELETE` operations inside the user transaction (supports single and composite primary keys, regardless of column order).
+- **Deterministic Ordering & Idempotency**: Vector clocks + UUIDv7 tie-breakers guarantee identical replay; SHA-256 content hashes are computed over sorted operation IDs.
+- **Explicit Conflict Detection & Resolution**: Tracks concurrent edits in `sync_conflicts` with `NoOpResolver` (manual `resolve_conflict`), `LWWResolver` (row-level & field-level, including `DELETE` conflicts), and `CustomResolver`.
+- **Self-Contained Bundles**: Export/import delta `.bundle` SQLite files with full integrity checks.
+- **HTTP & WebSocket Transports**: FastAPI server with HMAC-SHA256 request signing, replay protection (persistent nonces), `/sync/handshake`, `/sync/push`, `/sync/pull`, `/sync/health`, and `/ws/sync`.
+- **Schema Evolution & Log Compaction**: Safe additive migrations (`add_column`), snapshots, and log pruning via `LogCompactor`.
+- **Rust Core Crate (`rust/sqlite-sync-rs`)**: Zero-dependency Rust library and CLI (`sqlite-sync-rs`) implementing FIPS 180-4 SHA-256 op hashing, UUIDv7, `Hlc`/`HLClock`, canonical `VectorClock`, deterministic ordering, and LWW merge. Exposed to Python via `sqlite_sync.rust_backend` with automatic pure-Python fallback (`SQLITE_SYNC_RS_BIN`, `PATH`, or repo build dir).
+- **Production Dockerization**: Multi-stage `Dockerfile` (builds `sqlite-sync-rs` + runs Python FastAPI server as non-root user) and two-node `docker-compose.yml`.
 
-- **High Performance:** Optimized for speed and efficiency.
-- **Scalable Architecture:** Designed to grow with your needs.
-- **Clean Codebase:** Follows best practices and industry standards.
-- **Secure by Default:** Engineered with security in mind.
+## Installation
 
-## 🛠️ Prerequisites
+### Python Package
 
-Ensure you have the following installed in your environment before proceeding:
-- Appropriate runtime/compiler for `Python`
-- Standard development tools
+```bash
+git clone https://github.com/shivay00001/sqlite-sync-core.git
+cd sqlite-sync-core
+pip install -e ".[dev,server]"
+```
 
-## 📦 Installation
+### Rust Core Crate (`sqlite-sync-rs`)
 
-Follow standard installation steps for `Python` to set up the project locally:
+```bash
+cd rust/sqlite-sync-rs
+cargo test
+cargo build --release
+./target/release/sqlite-sync-rs self-test
+```
 
-1. Clone the repository:
-   ```bash
-   git clone https://github.com/Shivay00001/sqlite-sync-core.git
-   ```
-2. Navigate to the project directory:
-   ```bash
-   cd sqlite-sync-core
-   ```
-3. Install dependencies according to the standard `Python` ecosystem.
+## Quick Start (Python)
 
-## 💻 Usage
+```python
+from sqlite_sync import SyncEngine
 
-Run the project using standard execution commands for `Python`. Ensure all environment variables and configurations are set prior to execution.
+with SyncEngine("device_a.db") as engine_a, SyncEngine("device_b.db") as engine_b:
+    engine_a.initialize()
+    device_b_id = engine_b.initialize()
 
-## 🤝 Contributing
+    for eng in (engine_a, engine_b):
+        eng.connection.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)")
+        eng.enable_sync_for_table("notes")
 
-Contributions, issues, and feature requests are welcome! Feel free to check the issues page.
+    engine_a.connection.execute("INSERT INTO notes VALUES (1, 'hello offline')")
+    engine_a.generate_bundle(device_b_id, "delta.bundle")
+    result = engine_b.import_bundle("delta.bundle")
+    print(f"Applied {result.applied_count} operations")
+```
 
-## 📝 License
+## CLI Usage
 
-This project is licensed under standard terms.
+```bash
+# Initialize and register a table
+sqlite-sync init app.db --table tasks
+
+# Start the HTTP/WebSocket sync server
+sqlite-sync serve app.db --host 0.0.0.0 --port 8000
+
+# Inspect status, vector clock, and unresolved conflicts
+sqlite-sync status app.db
+
+# Resolve a conflict manually
+sqlite-sync resolve app.db --id <conflict_id_hex> --strategy remote
+
+# Create a snapshot or apply an additive schema migration
+sqlite-sync snapshot app.db
+sqlite-sync migrate app.db --table tasks --add-column priority --type INTEGER
+
+# Rust core utility CLI
+sqlite-sync-rs uuid7
+sqlite-sync-rs hlc node-a
+sqlite-sync-rs vc-merge '{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": 2}' '{"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": 1}'
+sqlite-sync-rs hash-ops <op_id_hex_1> <op_id_hex_2>
+```
+
+## Docker
+
+### Single Node
+
+```bash
+docker build -t sqlite-sync-core .
+docker run -p 8000:8000 \
+  -e SQLITE_SYNC_SIGNING_SECRET="your-strong-secret" \
+  -v sqlite_sync_data:/data \
+  sqlite-sync-core
+```
+
+### Two-Node Compose Setup
+
+```bash
+SQLITE_SYNC_SIGNING_SECRET="shared-secret" docker compose up --build
+```
+
+- Node A: `http://localhost:8000/sync/health`
+- Node B: `http://localhost:8001/sync/health`
+
+## Testing
+
+```bash
+# Python unit + integration + end-to-end tests
+pytest tests/ -v
+
+# Enterprise module checks
+python test_enterprise.py
+
+# Rust core crate tests
+cd rust/sqlite-sync-rs && cargo test
+```
+
+## Contributing
+
+Contributions, issues, and feature requests are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License
+
+Licensed under **AGPL-3.0**. See [LICENSE](LICENSE) for details.

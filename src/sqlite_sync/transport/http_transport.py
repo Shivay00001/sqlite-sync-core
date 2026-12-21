@@ -43,6 +43,7 @@ class HTTPTransport(TransportAdapter):
         self._timeout = timeout
         self._connected = False
         self._remote_vc: dict[str, int] = {}
+        self._local_vc: dict[str, int] = {}
         self._client = httpx.AsyncClient(timeout=timeout)
         
         # Initialize security manager for signing
@@ -82,6 +83,7 @@ class HTTPTransport(TransportAdapter):
         from server for the caller to apply before data sync.
         """
         try:
+            self._local_vc = dict(local_vc)
             payload = {
                 "device_id": self._device_id.hex(),
                 "vector_clock": local_vc,
@@ -95,6 +97,7 @@ class HTTPTransport(TransportAdapter):
             )
             
             self._remote_vc = data.get("vector_clock", {})
+            self._remote_device_id = data.get("device_id")
             self._remote_schema_version = data.get("schema_version", 0)
             self._remote_schema_hash = data.get("schema_hash", "")
             self._pending_migrations = data.get("pending_migrations", [])
@@ -141,7 +144,7 @@ class HTTPTransport(TransportAdapter):
         try:
             payload = {
                 "device_id": self._device_id.hex(),
-                "since_vector_clock": self._remote_vc
+                "since_vector_clock": self._local_vc
             }
             
             data = await self._signed_request(
@@ -201,7 +204,7 @@ class HTTPTransport(TransportAdapter):
             "new_values": op.new_values.hex() if op.new_values else None,
             "schema_version": op.schema_version,
             "created_at": op.created_at,
-            "hlc": op.hlc.hex() if op.hlc else None,
+            "hlc": op.hlc if isinstance(op.hlc, str) else (op.hlc.hex() if op.hlc else None),
         }
     
     def _deserialize_op(self, data: dict) -> SyncOperation:
@@ -218,7 +221,7 @@ class HTTPTransport(TransportAdapter):
             new_values=bytes.fromhex(data["new_values"]) if data.get("new_values") else None,
             schema_version=data["schema_version"],
             created_at=data["created_at"],
-            hlc=bytes.fromhex(data["hlc"]) if data.get("hlc") else None,
+            hlc=data.get("hlc") or "0:0:",
             is_local=False,
             applied_at=None
         )
