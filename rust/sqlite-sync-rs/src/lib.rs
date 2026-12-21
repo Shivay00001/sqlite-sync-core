@@ -4,6 +4,7 @@
 //! SHA-256 bundle content hashing match the Python `sqlite_sync` package
 //! byte-for-byte.
 
+pub mod ffi;
 pub mod hlc;
 pub mod lww;
 pub mod ordering;

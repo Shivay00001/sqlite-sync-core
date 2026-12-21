@@ -78,9 +78,10 @@ def generate_bundle(
             operations,
         )
         
-        # Calculate content hash (sorted by op_id to match validate.py ORDER BY op_id)
-        op_ids = sorted(op[0] for op in operations)
-        content_hash = sha256_operations(op_ids)
+        # Calculate content hash (sorted by op_id; uses in-process Rust cdylib when available)
+        from sqlite_sync.rust_backend import sha256_operations_canonical
+        op_ids = [op[0] for op in operations]
+        content_hash = sha256_operations_canonical(op_ids)
         
         # Insert metadata
         device_id = get_device_id(local_conn)

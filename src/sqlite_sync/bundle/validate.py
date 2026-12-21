@@ -170,8 +170,9 @@ def _verify_content_hash(
             reason="op_count_mismatch",
         )
     
-    # Calculate and compare hash
-    calculated_hash = sha256_operations(op_ids)
+    # Calculate and compare hash (uses in-process Rust cdylib when available)
+    from sqlite_sync.rust_backend import sha256_operations_canonical
+    calculated_hash = sha256_operations_canonical(op_ids)
     
     if calculated_hash != metadata.content_hash:
         raise BundleError(

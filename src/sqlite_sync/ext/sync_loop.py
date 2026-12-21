@@ -115,6 +115,11 @@ class SyncLoop:
                 await self._task
             except asyncio.CancelledError:
                 pass
+        if self._transport.is_connected():
+            try:
+                await self._transport.disconnect()
+            except Exception:
+                pass
         self._set_status(SyncStatus.STOPPED)
         logger.info("Sync loop stopped")
     
@@ -156,9 +161,10 @@ class SyncLoop:
                 if not await self._transport.connect():
                     raise ConnectionError("Failed to connect to remote")
             
-            # Exchange vector clocks
+            # Exchange vector clocks (including local schema version)
             local_vc = self._engine.get_vector_clock()
-            remote_vc = await self._transport.exchange_vector_clock(local_vc)
+            local_schema = self._engine.get_schema_version()
+            remote_vc = await self._transport.exchange_vector_clock(local_vc, local_schema)
             
             # Get and send local ops
             local_ops = self._engine.get_new_operations(remote_vc)

@@ -111,5 +111,7 @@ jobs:
     - uses: actions/checkout@v4
     - name: Build Docker image
       run: docker build -t sqlite-sync-core:ci .
-    - name: Smoke test Rust binary inside container
-      run: docker run --rm sqlite-sync-core:ci sqlite-sync-rs self-test
+    - name: Smoke test Rust binary and in-process cdylib inside container
+      run: |
+        docker run --rm sqlite-sync-core:ci sqlite-sync-rs self-test
+        docker run --rm sqlite-sync-core:ci python -c "from sqlite_sync import rust_backend; assert rust_backend.get_backend_mode() == 'cdylib', rust_backend.get_backend_mode(); print('cdylib active:', rust_backend.rust_self_test())"

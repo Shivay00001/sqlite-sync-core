@@ -12,3 +12,4 @@ path = "src/main.rs"
 [lib]
 name = "sqlite_sync_rs"
 path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]

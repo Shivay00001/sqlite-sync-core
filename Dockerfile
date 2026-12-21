@@ -35,8 +35,9 @@ COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
 RUN pip install --upgrade pip && pip install ".[server]"
 
-# Copy compiled Rust core binary from stage 1
+# Copy compiled Rust core binary AND in-process cdylib shared library from stage 1
 COPY --from=rust-builder /build/rust/sqlite-sync-rs/target/release/sqlite-sync-rs /usr/local/bin/sqlite-sync-rs
+COPY --from=rust-builder /build/rust/sqlite-sync-rs/target/release/libsqlite_sync_rs.so /usr/local/lib/libsqlite_sync_rs.so
 
 USER sync
 

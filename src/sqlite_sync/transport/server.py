@@ -822,3 +822,380 @@ async def websocket_sync(websocket: WebSocket):
         if engine:
             engine.close()
 
+
+# =============================================================================
+# Isolated App Factory (used by SyncNode for unified FastAPI stack)
+# =============================================================================
+
+def create_node_app(
+    db_path: str,
+    signing_secret: str = "change-me-in-production",
+    server_device_id: bytes | None = None,
+    nonce_db_path: str | None = None,
+    auth_db_path: str | None = None,
+    rate_limit_rpm: int = 600,
+    max_body_bytes: int = 16 * 1024 * 1024,
+    cors_origins: Optional[list[str]] = None,
+    conflict_resolver: Any = None,
+    require_auth: bool = False,
+) -> FastAPI:
+    """
+    Create a self-contained, isolated FastAPI sync server application.
+
+    Unlike the module-level `app`, each instance owns its own database path,
+    nonce store, signing secret, rate limiter, and optional AuthManager — so
+    multiple `SyncNode` instances can run safely in the same process.
+    """
+    resolved_nonce_db = nonce_db_path or f"{db_path}.nonces.db"
+    resolved_dev_id = server_device_id or b"node-server-0001"
+    node_security = SecurityManager(
+        device_id=resolved_dev_id,
+        signing_key=signing_secret.encode(),
+        nonce_db_path=resolved_nonce_db,
+    )
+    node_rate_limiter = SlidingWindowRateLimiter(rate_limit_rpm)
+    node_ws_manager = ConnectionManager()
+    node_auth_conn: Optional[sqlite3.Connection] = None
+    node_auth_manager: Optional[AuthManager] = None
+    if auth_db_path:
+        node_auth_conn = sqlite3.connect(auth_db_path, check_same_thread=False)
+        node_auth_manager = AuthManager(
+            node_auth_conn, jwt_secret=signing_secret.encode(), require_approval=False
+        )
+
+    @asynccontextmanager
+    async def node_lifespan(_app: FastAPI):
+        try:
+            with SyncEngine(db_path, conflict_resolver=conflict_resolver) as eng:
+                eng.initialize()
+            yield
+        finally:
+            node_security.close()
+            if node_auth_conn is not None:
+                node_auth_conn.close()
+
+    node_app = FastAPI(title="SQLite Sync Node", lifespan=node_lifespan)
+    node_app.state.security_manager = node_security
+    node_app.state.rate_limiter = node_rate_limiter
+    node_app.state.auth_manager = node_auth_manager
+
+    if cors_origins:
+        node_app.add_middleware(
+            CORSMiddleware,
+            allow_origins=cors_origins,
+            allow_credentials=True,
+            allow_methods=["GET", "POST"],
+            allow_headers=["*"],
+        )
+
+    @node_app.middleware("http")
+    async def _node_body_limit(request: Request, call_next):
+        cl = request.headers.get("content-length")
+        if cl:
+            try:
+                if int(cl) > max_body_bytes:
+                    return JSONResponse(
+                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        content={"detail": f"Request body exceeds limit of {max_body_bytes} bytes"},
+                    )
+            except ValueError:
+                return JSONResponse(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    content={"detail": "Invalid Content-Length header"},
+                )
+        return await call_next(request)
+
+    def _node_engine() -> SyncEngine:
+        return SyncEngine(db_path, conflict_resolver=conflict_resolver)
+
+    async def _verify_node_request(
+        request: Request,
+        x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
+        x_sync_device_id: Optional[str] = Header(None, alias="X-Sync-Device-Id"),
+        x_sync_timestamp: Optional[str] = Header(None, alias="X-Sync-Timestamp"),
+        x_sync_nonce: Optional[str] = Header(None, alias="X-Sync-Nonce"),
+        x_sync_signature: Optional[str] = Header(None, alias="X-Sync-Signature"),
+    ) -> dict[str, Any]:
+        if x_api_key is not None:
+            if node_auth_manager is not None:
+                res = node_auth_manager.authenticate_api_key(x_api_key)
+                if not res.authenticated or not res.device_id:
+                    raise HTTPException(status_code=401, detail="Invalid or revoked API key")
+                rate_key = res.device_id
+                role = res.role or DeviceRole.READ_ONLY
+            elif hmac.compare_digest(x_api_key.encode(), signing_secret.encode()):
+                rate_key = x_sync_device_id or "shared-secret"
+                role = DeviceRole.READ_WRITE
+            else:
+                raise HTTPException(status_code=401, detail="Invalid API key")
+
+            allowed, retry_after = node_rate_limiter.allow(rate_key)
+            if not allowed:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Rate limit exceeded",
+                    headers={"Retry-After": str(retry_after)},
+                )
+            return {"auth_type": "api_key", "device_id": rate_key, "role": role}
+
+        if not require_auth and not any(
+            [x_sync_device_id, x_sync_timestamp, x_sync_nonce, x_sync_signature]
+        ):
+            return {
+                "auth_type": "none",
+                "device_id": "anonymous",
+                "role": DeviceRole.READ_WRITE,
+            }
+
+        if not all([x_sync_device_id, x_sync_timestamp, x_sync_nonce, x_sync_signature]):
+            raise HTTPException(status_code=401, detail="Authentication headers required")
+
+        allowed, retry_after = node_rate_limiter.allow(x_sync_device_id)
+        if not allowed:
+            raise HTTPException(
+                status_code=429,
+                detail="Rate limit exceeded",
+                headers={"Retry-After": str(retry_after)},
+            )
+        body_bytes = await request.body()
+        if len(body_bytes) > max_body_bytes:
+            raise HTTPException(status_code=413, detail="Request body too large")
+        try:
+            bundle = SignedBundle(
+                bundle_data=body_bytes,
+                signature=bytes.fromhex(x_sync_signature),
+                device_id=bytes.fromhex(x_sync_device_id),
+                timestamp=int(x_sync_timestamp),
+                nonce=bytes.fromhex(x_sync_nonce),
+                signature_type="hmac",
+            )
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid header format")
+        if not node_security.verify_signature(bundle):
+            raise HTTPException(status_code=401, detail="Invalid signature or replay detected")
+        return {
+            "auth_type": "hmac",
+            "device_id": x_sync_device_id,
+            "role": DeviceRole.READ_WRITE,
+        }
+
+    @node_app.get("/sync/health")
+    async def _health():
+        return {"status": "ok", "service": "sqlite-sync-node"}
+
+    @node_app.get("/sync/ready")
+    async def _ready():
+        try:
+            with _node_engine() as eng:
+                check = eng.connection.execute("PRAGMA quick_check").fetchone()
+                if not check or check[0] != "ok":
+                    return JSONResponse(status_code=503, content={"status": "not_ready"})
+                _ = eng.get_schema_version()
+                return {"status": "ready", "service": "sqlite-sync-node"}
+        except Exception:
+            return JSONResponse(status_code=503, content={"status": "not_ready"})
+
+    @node_app.get("/sync/metrics")
+    async def _metrics():
+        return PlainTextResponse(
+            content=get_registry().export_prometheus(),
+            media_type="text/plain; version=0.0.4; charset=utf-8",
+        )
+
+    @node_app.get("/sync/conflicts")
+    async def _conflicts(_auth: dict[str, Any] = Depends(_verify_node_request)):
+        with _node_engine() as eng:
+            conflicts = eng.get_unresolved_conflicts()
+            return {
+                "count": len(conflicts),
+                "conflicts": [
+                    {
+                        "conflict_id": c.conflict_id.hex(),
+                        "table_name": c.table_name,
+                        "row_pk": c.row_pk.hex(),
+                        "local_op_id": c.local_op_id.hex(),
+                        "remote_op_id": c.remote_op_id.hex(),
+                        "detected_at": c.detected_at,
+                    }
+                    for c in conflicts
+                ],
+            }
+
+    @node_app.post("/sync/handshake")
+    async def _handshake(
+        req: HandshakeRequest,
+        _auth: dict[str, Any] = Depends(_verify_node_request),
+    ):
+        with _node_engine() as eng:
+            info = eng.get_schema_info()
+            local_ver = info["version"]
+            pending: list[dict] = []
+            safe = True
+            if req.schema_version < local_ver:
+                pending = eng.get_pending_migrations_for(req.schema_version)
+                safe = eng.are_migrations_safe(pending)
+                if not safe:
+                    raise HTTPException(status_code=409, detail="Unsafe schema migration required")
+            elif req.schema_version > local_ver and not eng.check_compatibility(req.schema_version):
+                raise HTTPException(status_code=409, detail="Schema incompatibility")
+            return {
+                "device_id": eng.device_id.hex(),
+                "vector_clock": eng.get_vector_clock(),
+                "schema_version": local_ver,
+                "schema_hash": info["hash"],
+                "pending_migrations": pending,
+                "migrations_safe": safe,
+                "protocol_version": 1,
+            }
+
+    @node_app.post("/sync/push")
+    async def _push(
+        req: PushRequest,
+        auth: dict[str, Any] = Depends(_verify_node_request),
+    ):
+        if auth.get("role") not in (DeviceRole.READ_WRITE, DeviceRole.ADMIN):
+            raise HTTPException(status_code=403, detail="Write permission required for push")
+        if auth["auth_type"] != "none" and not hmac.compare_digest(
+            req.device_id.lower(), auth["device_id"].lower()
+        ):
+            raise HTTPException(status_code=403, detail="Device ID mismatch")
+        if len(req.operations) > MAX_BUNDLE_OPERATIONS:
+            raise HTTPException(status_code=413, detail="Batch exceeds MAX_BUNDLE_OPERATIONS")
+        try:
+            source_id = bytes.fromhex(req.device_id)
+            if len(source_id) != 16:
+                raise ValueError("device_id must be 16 bytes")
+            ops = [deserialize_operation(d) for d in req.operations]
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid operation payload: {exc}")
+        with _node_engine() as eng:
+            result = eng.apply_batch(
+                operations=ops,
+                source_device_id=source_id,
+                bundle_id=bytes.fromhex(req.bundle_id) if req.bundle_id else None,
+            )
+            sync_operations_total.inc(result.applied_count, op_type="push", status="applied")
+            if result.conflict_count:
+                sync_conflicts_total.inc(result.conflict_count, table="batch")
+            return {
+                "accepted_count": result.applied_count,
+                "conflict_count": result.conflict_count,
+                "duplicate_count": result.duplicate_count,
+            }
+
+    @node_app.post("/sync/pull")
+    async def _pull(
+        req: PullRequest,
+        auth: dict[str, Any] = Depends(_verify_node_request),
+    ):
+        if auth["auth_type"] != "none" and not hmac.compare_digest(
+            req.device_id.lower(), auth["device_id"].lower()
+        ):
+            raise HTTPException(status_code=403, detail="Device ID mismatch")
+        eff_limit = max(1, min(req.limit, MAX_PULL_LIMIT))
+        with _node_engine() as eng:
+            ops = eng.get_new_operations(since_vector_clock=req.since_vector_clock)
+            has_more = len(ops) > eff_limit
+            serialized = [serialize_operation(op) for op in ops[:eff_limit]]
+            sync_operations_total.inc(len(serialized), op_type="pull", status="sent")
+            return {
+                "operations": serialized,
+                "count": len(serialized),
+                "has_more": has_more,
+                "server_vector_clock": eng.get_vector_clock(),
+            }
+
+    @node_app.websocket("/ws/sync")
+    async def _ws_sync(websocket: WebSocket):
+        device_id = None
+        authenticated = False
+        ws_role = DeviceRole.READ_WRITE
+        eng: Optional[SyncEngine] = None
+        try:
+            await websocket.accept()
+            while True:
+                try:
+                    msg = await websocket.receive_json()
+                except Exception:
+                    break
+                mtype = msg.get("type")
+                if mtype == "handshake":
+                    device_id = msg.get("device_id", "unknown")
+                    tok = msg.get("auth_token") or ""
+                    if not require_auth and not tok:
+                        auth_ok = True
+                    else:
+                        auth_ok = hmac.compare_digest(tok.encode(), signing_secret.encode())
+                        if not auth_ok and node_auth_manager is not None and tok.startswith("ssk_"):
+                            res = node_auth_manager.authenticate_api_key(tok)
+                            if res.authenticated and res.device_id and hmac.compare_digest(
+                                device_id.lower(), res.device_id.lower()
+                            ):
+                                auth_ok = True
+                                ws_role = res.role or DeviceRole.READ_ONLY
+                    if not auth_ok:
+                        await websocket.send_json({"type": "error", "message": "Authentication failed"})
+                        await websocket.close(code=1008)
+                        break
+                    authenticated = True
+                    node_ws_manager.active_connections[device_id] = websocket
+                    eng = _node_engine()
+                    with eng:
+                        info = eng.get_schema_info()
+                        await websocket.send_json({
+                            "type": "handshake_response",
+                            "device_id": eng.device_id.hex(),
+                            "vector_clock": eng.get_vector_clock(),
+                            "schema_version": info["version"],
+                            "schema_hash": info["hash"],
+                            "pending_migrations": [],
+                        })
+                elif not authenticated:
+                    await websocket.send_json({"type": "error", "message": "Handshake authentication required"})
+                    await websocket.close(code=1008)
+                    break
+                elif mtype == "push":
+                    if ws_role not in (DeviceRole.READ_WRITE, DeviceRole.ADMIN):
+                        await websocket.send_json({"type": "error", "message": "Write permission required for push"})
+                        continue
+                    raw_dev = msg.get("device_id") or device_id or ""
+                    if not device_id or not hmac.compare_digest(raw_dev.lower(), device_id.lower()):
+                        await websocket.send_json({"type": "error", "message": "Device ID mismatch"})
+                        continue
+                    ops = [deserialize_operation(d) for d in msg.get("operations", [])]
+                    if eng is None:
+                        eng = _node_engine()
+                    with eng:
+                        src_id = bytes.fromhex(raw_dev) if len(raw_dev) == 32 else b"\x00" * 16
+                        res = eng.apply_batch(ops, src_id)
+                        await websocket.send_json({
+                            "type": "push_response",
+                            "accepted_count": res.applied_count,
+                            "conflict_count": res.conflict_count,
+                            "duplicate_count": res.duplicate_count,
+                        })
+                elif mtype == "pull":
+                    if eng is None:
+                        eng = _node_engine()
+                    with eng:
+                        ops = eng.get_new_operations(since_vector_clock=msg.get("since_vector_clock", {}))
+                        await websocket.send_json({
+                            "type": "pull_response",
+                            "operations": [serialize_operation(op) for op in ops],
+                            "count": len(ops),
+                            "server_vector_clock": eng.get_vector_clock(),
+                        })
+                elif mtype == "ack":
+                    pass
+                else:
+                    await websocket.send_json({"type": "error", "message": f"Unknown message type: {mtype}"})
+        except WebSocketDisconnect:
+            pass
+        finally:
+            if device_id:
+                node_ws_manager.disconnect(device_id)
+            if eng is not None:
+                eng.close()
+
+    return node_app
+

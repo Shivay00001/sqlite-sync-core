@@ -1,16 +1,22 @@
 """
-rust_backend.py - Optional Rust backend bridge for sqlite-sync-core.
+rust_backend.py - In-process Rust C-ABI bridge (+ CLI & Python fallbacks).
 
-Locates the compiled `sqlite-sync-rs` binary (via `SQLITE_SYNC_RS_BIN`, `PATH`,
-or the repository's `rust/sqlite-sync-rs/target/release/` directory) and
-delegates supported primitives to it, with automatic pure-Python fallback.
+Priority order:
+1. In-process shared library (`libsqlite_sync_rs.{so,dylib}` / `sqlite_sync_rs.dll`)
+   via `ctypes` — zero subprocess overhead, safe across arbitrary batch sizes.
+2. CLI binary (`sqlite-sync-rs`) via subprocess (if `SQLITE_SYNC_RS_BIN` or `PATH`).
+3. Pure-Python fallback (always works with zero native dependencies).
+
+Set `SQLITE_SYNC_RS_DISABLED=1` to force the pure-Python backend.
 """
 
 from __future__ import annotations
 
+import ctypes
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Iterable
 
@@ -22,9 +28,86 @@ from sqlite_sync.log.vector_clock import (
 from sqlite_sync.utils.hashing import sha256_operations
 from sqlite_sync.utils.uuid7 import generate_uuid_v7 as _py_generate_uuid_v7
 
+_COMPARE_MAP = {0: "equal", 1: "dominates", 2: "dominated", 3: "concurrent"}
+_LIB_CACHE: dict[str, ctypes.CDLL | None] = {}
+
+
+def _is_disabled() -> bool:
+    return os.environ.get("SQLITE_SYNC_RS_DISABLED", "").lower() in ("1", "true", "yes")
+
+
+def _lib_filenames() -> tuple[str, ...]:
+    if sys.platform == "darwin":
+        return ("libsqlite_sync_rs.dylib", "libsqlite_sync_rs.so")
+    if sys.platform == "win32":
+        return ("sqlite_sync_rs.dll", "libsqlite_sync_rs.dll")
+    return ("libsqlite_sync_rs.so",)
+
+
+def find_rust_library() -> str | None:
+    """Locate the compiled Rust `cdylib` shared library if present."""
+    if _is_disabled():
+        return None
+
+    env_lib = os.environ.get("SQLITE_SYNC_RS_LIB")
+    if env_lib:
+        return env_lib if os.path.isfile(env_lib) else None
+
+    # If caller explicitly points SQLITE_SYNC_RS_BIN to a nonexistent path, respect that
+    env_bin = os.environ.get("SQLITE_SYNC_RS_BIN")
+    if env_bin and not (os.path.isfile(env_bin) and os.access(env_bin, os.X_OK)):
+        return None
+
+    candidates: list[Path] = []
+    repo_root = Path(__file__).resolve().parents[2]
+    for profile in ("release", "debug"):
+        for fname in _lib_filenames():
+            candidates.append(repo_root / "rust" / "sqlite-sync-rs" / "target" / profile / fname)
+    for sys_dir in (Path("/usr/local/lib"), Path("/usr/lib")):
+        for fname in _lib_filenames():
+            candidates.append(sys_dir / fname)
+
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def _load_cdll() -> ctypes.CDLL | None:
+    lib_path = find_rust_library()
+    if not lib_path:
+        return None
+    if lib_path in _LIB_CACHE:
+        return _LIB_CACHE[lib_path]
+    try:
+        lib = ctypes.CDLL(lib_path)
+        lib.ssrs_uuid_v7.argtypes = [ctypes.c_void_p]
+        lib.ssrs_uuid_v7.restype = ctypes.c_int
+
+        lib.ssrs_sha256_ops.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+        lib.ssrs_sha256_ops.restype = ctypes.c_int
+
+        lib.ssrs_vc_merge.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+        lib.ssrs_vc_merge.restype = ctypes.c_void_p
+
+        lib.ssrs_vc_compare.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+        lib.ssrs_vc_compare.restype = ctypes.c_int
+
+        lib.ssrs_free_string.argtypes = [ctypes.c_void_p]
+        lib.ssrs_free_string.restype = None
+
+        _LIB_CACHE[lib_path] = lib
+        return lib
+    except OSError:
+        _LIB_CACHE[lib_path] = None
+        return None
+
 
 def find_rust_binary() -> str | None:
-    """Return the path to `sqlite-sync-rs` if available, else None."""
+    """Return the path to `sqlite-sync-rs` CLI binary if available, else None."""
+    if _is_disabled():
+        return None
+
     env_bin = os.environ.get("SQLITE_SYNC_RS_BIN")
     if env_bin:
         return env_bin if (os.path.isfile(env_bin) and os.access(env_bin, os.X_OK)) else None
@@ -33,7 +116,6 @@ def find_rust_binary() -> str | None:
     if path_bin:
         return path_bin
 
-    # Repo-relative dev/release build location
     repo_root = Path(__file__).resolve().parents[2]
     for profile in ("release", "debug"):
         candidate = repo_root / "rust" / "sqlite-sync-rs" / "target" / profile / "sqlite-sync-rs"
@@ -43,9 +125,18 @@ def find_rust_binary() -> str | None:
     return None
 
 
+def get_backend_mode() -> str:
+    """Return active backend mode: 'cdylib', 'cli', or 'python'."""
+    if _load_cdll() is not None:
+        return "cdylib"
+    if find_rust_binary() is not None:
+        return "cli"
+    return "python"
+
+
 def is_rust_available() -> bool:
-    """Return True if the `sqlite-sync-rs` executable is discoverable."""
-    return find_rust_binary() is not None
+    """Return True if either the in-process Rust library or CLI binary is available."""
+    return _load_cdll() is not None or find_rust_binary() is not None
 
 
 def _run_rust(args: list[str], timeout: float = 5.0) -> str | None:
@@ -66,15 +157,38 @@ def _run_rust(args: list[str], timeout: float = 5.0) -> str | None:
 
 
 def rust_self_test() -> dict[str, str] | None:
-    """Run `sqlite-sync-rs self-test` and parse its output, or None if unavailable."""
+    """Verify the Rust backend via CLI self-test (or in-process cdylib smoke test)."""
     out = _run_rust(["self-test"])
-    if not out or not out.startswith("OK "):
-        return None
-    return {"status": "ok", "raw": out, "binary": find_rust_binary() or ""}
+    if out and out.startswith("OK "):
+        return {
+            "status": "ok",
+            "mode": get_backend_mode(),
+            "raw": out,
+            "binary": find_rust_binary() or "",
+            "library": find_rust_library() or "",
+        }
+    lib = _load_cdll()
+    if lib is not None:
+        uid = generate_uuid_v7()
+        digest = sha256_operations_canonical([uid])
+        return {
+            "status": "ok",
+            "mode": "cdylib",
+            "raw": f"OK uuid7={uid.hex()} hash={digest.hex()}",
+            "binary": "",
+            "library": find_rust_library() or "",
+        }
+    return None
 
 
 def generate_uuid_v7() -> bytes:
-    """Generate a 16-byte UUIDv7 via Rust if available, else pure Python."""
+    """Generate a 16-byte UUIDv7 (Rust cdylib → CLI → Python)."""
+    lib = _load_cdll()
+    if lib is not None:
+        buf = ctypes.create_string_buffer(16)
+        if lib.ssrs_uuid_v7(buf) == 0:
+            return buf.raw
+
     out = _run_rust(["uuid7"])
     if out and len(out) == 32:
         try:
@@ -87,21 +201,37 @@ def generate_uuid_v7() -> bytes:
 
 
 def sha256_operations_canonical(op_ids: Iterable[bytes]) -> bytes:
-    """Compute canonical SHA-256 over sorted 16-byte op_ids (Rust with Python fallback)."""
+    """Compute canonical SHA-256 over sorted 16-byte op_ids (Rust cdylib → CLI → Python)."""
     id_list = list(op_ids)
-    # Use Rust when binary is available and argument list stays well below ARG_MAX
-    if len(id_list) <= 512 and all(len(oid) == 16 for oid in id_list):
-        out = _run_rust(["hash-ops", *(oid.hex() for oid in id_list)])
-        if out and len(out) == 64:
-            try:
-                return bytes.fromhex(out)
-            except ValueError:
-                pass
+    if all(len(oid) == 16 for oid in id_list):
+        lib = _load_cdll()
+        if lib is not None:
+            packed = b"".join(id_list)
+            out_buf = ctypes.create_string_buffer(32)
+            if lib.ssrs_sha256_ops(packed if packed else None, len(id_list), out_buf) == 0:
+                return out_buf.raw
+
+        if len(id_list) <= 512:
+            out = _run_rust(["hash-ops", *(oid.hex() for oid in id_list)])
+            if out and len(out) == 64:
+                try:
+                    return bytes.fromhex(out)
+                except ValueError:
+                    pass
     return sha256_operations(sorted(id_list))
 
 
 def vc_merge(vc1_json: str, vc2_json: str) -> str:
-    """Merge two canonical vector clock JSON strings (Rust with Python fallback)."""
+    """Merge two canonical vector clock JSON strings (Rust cdylib → CLI → Python)."""
+    lib = _load_cdll()
+    if lib is not None:
+        ptr = lib.ssrs_vc_merge(vc1_json.encode("utf-8"), vc2_json.encode("utf-8"))
+        if ptr:
+            try:
+                return ctypes.cast(ptr, ctypes.c_char_p).value.decode("utf-8")
+            finally:
+                lib.ssrs_free_string(ptr)
+
     out = _run_rust(["vc-merge", vc1_json, vc2_json])
     if out and out.startswith("{"):
         return out
@@ -110,6 +240,12 @@ def vc_merge(vc1_json: str, vc2_json: str) -> str:
 
 def vc_compare(vc1_json: str, vc2_json: str) -> str:
     """Compare two vector clocks: 'equal', 'dominates', 'dominated', or 'concurrent'."""
+    lib = _load_cdll()
+    if lib is not None:
+        code = lib.ssrs_vc_compare(vc1_json.encode("utf-8"), vc2_json.encode("utf-8"))
+        if code in _COMPARE_MAP:
+            return _COMPARE_MAP[code]
+
     out = _run_rust(["vc-compare", vc1_json, vc2_json])
     if out in ("equal", "dominates", "dominated", "concurrent"):
         return out
