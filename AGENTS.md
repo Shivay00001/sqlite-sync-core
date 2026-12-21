@@ -6,7 +6,8 @@
 - Explicit conflict detection (`sync_conflicts`) with `NoOpResolver` (manual), `LWWResolver` (row/field + DELETE), and `CustomResolver`
 - Unified hardened FastAPI/uvicorn server (HMAC-SHA256 signing **and** per-device `X-API-Key` RBAC, WebSocket `/ws/sync`, rate limiting, body limits, `/sync/ready`, `/sync/metrics`, `/sync/conflicts`, `/sync/agent-card`)
 - In-process pure-Rust C-ABI shared library (`rust/sqlite-sync-rs` → `libsqlite_sync_rs.so` / `.dylib` / `.dll` + CLI `sqlite-sync-rs` + C header `include/sqlite_sync_rs.h`) loaded via `ctypes` with CLI & pure-Python fallbacks
-- Built-in **MCP JSON-RPC 2.0 server** (`sqlite-sync mcp <db_path>`) exposing 9 safe agent tools
+- Built-in **MCP JSON-RPC 2.0 server** (`sqlite-sync mcp <db_path>`) exposing 11 safe agent tools (including `sync_audit_verify` / `sync_audit_export`)
+- **Tamper-Evident Audit Chain USP** (`src/sqlite_sync/audit/integrity_chain.py`): SHA-256 hash-chained `sync_audit_chain` ledger + signed JSON compliance certificates (`GET /sync/audit/{verify,export}`, `sqlite-sync audit`)
 - Zero-dependency JS/ESM client SDK (`sdk/js/sqlite-sync-client.mjs`)
 - Dual-license model: **AGPL-3.0** + offline **Commercial License** (`COMMERCIAL_LICENSE.md`, `src/sqlite_sync/licensing.py`)
 
@@ -60,7 +61,7 @@ docker run --rm -i -v sqlite_sync_data:/data sqlite-sync-core sqlite-sync mcp /d
 }
 ```
 
-Available MCP tools: `sync_status`, `sync_health`, `sync_list_conflicts`, `sync_resolve_conflict`, `sync_export_bundle`, `sync_import_bundle`, `sync_snapshot`, `sync_migrate_add_column`, `sync_query_readonly`.
+Available MCP tools: `sync_status`, `sync_health`, `sync_list_conflicts`, `sync_resolve_conflict`, `sync_export_bundle`, `sync_import_bundle`, `sync_snapshot`, `sync_migrate_add_column`, `sync_query_readonly`, `sync_audit_verify`, `sync_audit_export`.
 
 ## Security Invariants (Do Not Break)
 

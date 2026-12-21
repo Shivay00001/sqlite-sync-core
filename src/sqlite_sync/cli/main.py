@@ -523,6 +523,33 @@ def license_info(
     console.print_json(data=info.to_dict())
 
 
+@app.command()
+def audit(
+    db_path: str = typer.Argument(..., help="Path to SQLite database"),
+    verify: bool = typer.Option(False, "--verify", help="Seal pending ops and verify SHA-256 audit chain"),
+    export: Optional[str] = typer.Option(None, "--export", "-o", help="Export compliance certificate JSON to path"),
+    secret: Optional[str] = typer.Option(None, "--secret", "-s", help="Optional HMAC-SHA256 signing secret"),
+):
+    """Verify or export tamper-evident cryptographic audit ledger certificates."""
+    engine = SyncEngine(db_path)
+    with engine:
+        engine.initialize()
+        if export:
+            cert = engine.export_compliance_report(signing_secret=secret)
+            with open(export, "w", encoding="utf-8") as fh:
+                json.dump(cert, fh, indent=2)
+            console.print(f"[green]Compliance report written to {export}[/green]")
+            if not cert["verification"]["valid"]:
+                raise typer.Exit(code=1)
+            return
+        newly_sealed = engine.seal_audit_chain()
+        res = engine.verify_audit_integrity().to_dict()
+        res["newly_sealed"] = newly_sealed
+        console.print_json(data=res)
+        if not res["valid"]:
+            raise typer.Exit(code=1)
+
+
 def main():
     app()
 

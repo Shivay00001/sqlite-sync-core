@@ -22,6 +22,8 @@
 - `GET /sync/metrics` — Prometheus exposition metrics
 - `GET /sync/agent-card` — AI agent capability discovery JSON
 - `GET /sync/conflicts` — Authenticated unresolved conflicts list
+- `GET /sync/audit/verify` — Seal & verify tamper-evident SHA-256 audit hash chain
+- `GET /sync/audit/export` — Export HMAC-SHA256 signed compliance certificate JSON
 - `POST /sync/handshake` — Vector clock & schema migration exchange
 - `POST /sync/push` — Push signed/RBAC-authorized operations
 - `POST /sync/pull` — Paginated delta pull (`limit`, `has_more`)

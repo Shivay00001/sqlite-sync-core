@@ -358,6 +358,8 @@ def _build_agent_card(service: str) -> dict[str, Any]:
         "description": "Local-first, offline-first SQLite synchronization core with Rust C-ABI, FastAPI/WS server, and MCP agent interface.",
         "capabilities": [
             "atomic_trigger_capture",
+            "tamper_evident_audit_chain",
+            "signed_compliance_reports",
             "delta_bundles",
             "conflict_resolution_lww_manual",
             "http_sync",
@@ -377,6 +379,8 @@ def _build_agent_card(service: str) -> dict[str, Any]:
             "metrics": "/sync/metrics",
             "agent_card": "/sync/agent-card",
             "conflicts": "/sync/conflicts",
+            "audit_verify": "/sync/audit/verify",
+            "audit_export": "/sync/audit/export",
             "handshake": "/sync/handshake",
             "push": "/sync/push",
             "pull": "/sync/pull",
@@ -391,6 +395,29 @@ def _build_agent_card(service: str) -> dict[str, Any]:
 async def agent_card():
     """AI agent discovery card describing capabilities, endpoints, and license."""
     return _build_agent_card("sqlite-sync")
+
+
+@app.get("/sync/audit/verify")
+async def audit_verify(
+    _auth: dict[str, Any] = Depends(verify_request),
+    engine: SyncEngine = Depends(get_engine),
+):
+    """Seal pending ops and verify the tamper-evident SHA-256 audit chain."""
+    with engine:
+        newly_sealed = engine.seal_audit_chain()
+        res = engine.verify_audit_integrity().to_dict()
+        res["newly_sealed"] = newly_sealed
+        return res
+
+
+@app.get("/sync/audit/export")
+async def audit_export(
+    _auth: dict[str, Any] = Depends(verify_request),
+    engine: SyncEngine = Depends(get_engine),
+):
+    """Export an HMAC-SHA256 signed compliance audit certificate."""
+    with engine:
+        return engine.export_compliance_report(signing_secret=SIGNING_SECRET)
 
 @app.post("/sync/handshake", dependencies=[Depends(verify_request)])
 async def handshake(request: HandshakeRequest, engine: SyncEngine = Depends(get_engine)):
@@ -1061,6 +1088,19 @@ def create_node_app(
     @node_app.get("/sync/agent-card")
     async def _agent_card():
         return _build_agent_card("sqlite-sync-node")
+
+    @node_app.get("/sync/audit/verify")
+    async def _audit_verify(_auth: dict[str, Any] = Depends(_verify_node_request)):
+        with _node_engine() as eng:
+            newly_sealed = eng.seal_audit_chain()
+            res = eng.verify_audit_integrity().to_dict()
+            res["newly_sealed"] = newly_sealed
+            return res
+
+    @node_app.get("/sync/audit/export")
+    async def _audit_export(_auth: dict[str, Any] = Depends(_verify_node_request)):
+        with _node_engine() as eng:
+            return eng.export_compliance_report(signing_secret=signing_secret)
 
     @node_app.get("/sync/conflicts")
     async def _conflicts(_auth: dict[str, Any] = Depends(_verify_node_request)):

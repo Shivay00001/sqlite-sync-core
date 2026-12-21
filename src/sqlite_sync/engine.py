@@ -273,6 +273,27 @@ class SyncEngine:
         from sqlite_sync.log_compaction import LogCompactor
         return LogCompactor(self.connection).create_snapshot()
 
+    def seal_audit_chain(self) -> int:
+        """Append unsealed operations into the tamper-evident SHA-256 audit chain."""
+        from sqlite_sync.audit.integrity_chain import AuditChainManager
+        return AuditChainManager(self.connection).seal_pending_operations()
+
+    def verify_audit_integrity(self) -> Any:
+        """Verify SHA-256 hash chain links and cross-check live operation payloads."""
+        from sqlite_sync.audit.integrity_chain import AuditChainManager
+        return AuditChainManager(self.connection).verify_chain()
+
+    def export_compliance_report(
+        self, signing_secret: bytes | str | None = None, seal_first: bool = True
+    ) -> dict[str, Any]:
+        """Export an auditable, optionally HMAC-SHA256 signed compliance certificate."""
+        from sqlite_sync.audit.integrity_chain import AuditChainManager
+        return AuditChainManager(self.connection).export_compliance_report(
+            device_id_hex=self.device_id.hex(),
+            signing_secret=signing_secret,
+            seal_first=seal_first,
+        )
+
     def get_schema_version(self) -> int:
         from sqlite_sync.db.migrations import get_schema_version
         return get_schema_version(self.connection)

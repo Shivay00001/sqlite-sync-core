@@ -121,6 +121,22 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "sync_audit_verify",
+        "description": "Seal pending operations and verify the tamper-evident SHA-256 audit hash chain.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "sync_audit_export",
+        "description": "Export a structured compliance audit certificate (optionally HMAC-SHA256 signed).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "signing_secret": {"type": "string", "description": "Optional HMAC signing secret"},
+            },
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -152,6 +168,8 @@ class SyncMCPServer:
             "sync_snapshot": self._tool_snapshot,
             "sync_migrate_add_column": self._tool_migrate_add_column,
             "sync_query_readonly": self._tool_query_readonly,
+            "sync_audit_verify": self._tool_audit_verify,
+            "sync_audit_export": self._tool_audit_export,
         }
 
     def _open_engine(self) -> SyncEngine:
@@ -275,6 +293,18 @@ class SyncMCPServer:
             return {"columns": columns, "rows": rows, "truncated": truncated}
         finally:
             conn.close()
+
+    def _tool_audit_verify(self, _args: dict[str, Any]) -> dict[str, Any]:
+        with self._open_engine() as eng:
+            newly_sealed = eng.seal_audit_chain()
+            result = eng.verify_audit_integrity().to_dict()
+            result["newly_sealed"] = newly_sealed
+            return result
+
+    def _tool_audit_export(self, args: dict[str, Any]) -> dict[str, Any]:
+        secret = args.get("signing_secret")
+        with self._open_engine() as eng:
+            return eng.export_compliance_report(signing_secret=secret)
 
     def handle_request(self, message: dict[str, Any]) -> dict[str, Any] | None:
         """Handle a single JSON-RPC 2.0 request. Returns None for notifications."""
