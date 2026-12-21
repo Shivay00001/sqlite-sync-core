@@ -346,6 +346,52 @@ async def metrics_endpoint():
         media_type="text/plain; version=0.0.4; charset=utf-8",
     )
 
+
+def _build_agent_card(service: str) -> dict[str, Any]:
+    from sqlite_sync import __version__, rust_backend
+    from sqlite_sync.licensing import get_active_license
+
+    return {
+        "name": "sqlite-sync-core",
+        "service": service,
+        "version": __version__,
+        "description": "Local-first, offline-first SQLite synchronization core with Rust C-ABI, FastAPI/WS server, and MCP agent interface.",
+        "capabilities": [
+            "atomic_trigger_capture",
+            "delta_bundles",
+            "conflict_resolution_lww_manual",
+            "http_sync",
+            "websocket_sync",
+            "api_key_rbac",
+            "hmac_signing",
+            "schema_evolution",
+            "mcp_server",
+            "rust_cdylib",
+        ],
+        "auth_modes": ["hmac_sha256", "api_key_rbac"],
+        "rust_backend_mode": rust_backend.get_backend_mode(),
+        "mcp_command": "sqlite-sync mcp <db_path>",
+        "endpoints": {
+            "health": "/sync/health",
+            "ready": "/sync/ready",
+            "metrics": "/sync/metrics",
+            "agent_card": "/sync/agent-card",
+            "conflicts": "/sync/conflicts",
+            "handshake": "/sync/handshake",
+            "push": "/sync/push",
+            "pull": "/sync/pull",
+            "websocket": "/ws/sync",
+            "openapi": "/openapi.json",
+        },
+        "license": get_active_license().to_dict(),
+    }
+
+
+@app.get("/sync/agent-card")
+async def agent_card():
+    """AI agent discovery card describing capabilities, endpoints, and license."""
+    return _build_agent_card("sqlite-sync")
+
 @app.post("/sync/handshake", dependencies=[Depends(verify_request)])
 async def handshake(request: HandshakeRequest, engine: SyncEngine = Depends(get_engine)):
     """Exchange vector clocks and device info."""
@@ -1011,6 +1057,10 @@ def create_node_app(
             content=body + "\n",
             media_type="text/plain; version=0.0.4; charset=utf-8",
         )
+
+    @node_app.get("/sync/agent-card")
+    async def _agent_card():
+        return _build_agent_card("sqlite-sync-node")
 
     @node_app.get("/sync/conflicts")
     async def _conflicts(_auth: dict[str, Any] = Depends(_verify_node_request)):

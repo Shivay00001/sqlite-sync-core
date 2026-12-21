@@ -502,6 +502,27 @@ def start(
         serve(db_path=db_path, host=host, port=port, reload=False)
 
 
+@app.command()
+def mcp(
+    db_path: str = typer.Argument(..., help="Path to SQLite database to expose via MCP stdio"),
+):
+    """Run the Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio for AI agents."""
+    from sqlite_sync.mcp_server import SyncMCPServer
+
+    SyncMCPServer(db_path).serve_stdio()
+
+
+@app.command("license")
+def license_info(
+    key: Optional[str] = typer.Option(None, "--key", help="Commercial SSLC.* license key to verify"),
+):
+    """Display active license tier (AGPL-3.0 Community or verified Commercial License)."""
+    from sqlite_sync.licensing import get_active_license, verify_license
+
+    info = verify_license(key) if key else get_active_license()
+    console.print_json(data=info.to_dict())
+
+
 def main():
     app()
 

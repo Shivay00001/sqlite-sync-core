@@ -22,7 +22,10 @@ Includes both the **Python synchronization engine / server / CLI** and a pure-**
 - **Enterprise Hardening**: Strict SQL identifier allowlisting & reserved-table blocking in `apply.py`, safe remote migration DDL reconstruction (never blindly executes untrusted SQL), foreign-key-safe `LogCompactor.prune_acknowledged_ops()`, unique nested savepoints in `CrashSafeExecutor`, and `SQLITE_SYNC_ENV=production` default-secret refusal.
 - **Schema Evolution & Log Compaction**: Safe additive migrations (`add_column`), snapshots, and log pruning via `LogCompactor`.
 - **Rust Core Library (`rust/sqlite-sync-rs`)**: Zero-dependency Rust library (`rlib` + C-ABI `cdylib` `libsqlite_sync_rs.so`) and CLI (`sqlite-sync-rs`) implementing FIPS 180-4 SHA-256 op hashing, UUIDv7, `Hlc`/`HLClock`, canonical `VectorClock`, deterministic ordering, and LWW merge. Loaded **in-process via `ctypes`** in `sqlite_sync.rust_backend` (wired into bundle generation & validation), with CLI subprocess and pure-Python fallbacks (`SQLITE_SYNC_RS_DISABLED=1` to force Python).
-- **Production Dockerization**: Multi-stage `Dockerfile` (builds `sqlite-sync-rs` + `libsqlite_sync_rs.so` → copies both into Python FastAPI non-root runtime) and two-node `docker-compose.yml`.
+- **AI Agent Ready (MCP + Discovery)**: Built-in zero-dependency **Model Context Protocol (MCP)** JSON-RPC 2.0 server (`sqlite-sync mcp <db_path>`) with 9 safe tools (including strictly read-only `sync_query_readonly`), `GET /sync/agent-card` discovery endpoint, [AGENTS.md](AGENTS.md), and [llms.txt](llms.txt).
+- **Commercial Dual-License Ready**: Open-source **AGPL-3.0** + offline **Commercial License** (`COMMERCIAL_LICENSE.md`, zero-telemetry HMAC-SHA256 `SSLC.*` license verification in `sqlite_sync.licensing`, `sqlite-sync license`).
+- **JS/ESM SDK & C-ABI Header**: Zero-dependency client SDK (`sdk/js/sqlite-sync-client.mjs`) and C header (`rust/sqlite-sync-rs/include/sqlite_sync_rs.h`).
+- **Production Dockerization**: Multi-stage `Dockerfile` (builds `sqlite-sync-rs` + `libsqlite_sync_rs.so` → copies both into Python FastAPI non-root `sqlitesync` runtime) and two-node `docker-compose.yml` — **verified passing in GitHub Actions Docker CI**.
 
 ## Installation
 

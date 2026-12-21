@@ -1,0 +1,28 @@
+# sqlite-sync-core
+
+> Offline-first, local-first SQLite synchronization core with in-process Rust C-ABI library (`libsqlite_sync_rs`), unified FastAPI HTTP/WebSocket server, built-in MCP JSON-RPC 2.0 agent server, Docker multi-stage packaging, and dual-license (AGPL-3.0 + Commercial) support. Built by VisionQuantech (https://visionquantech.com).
+
+## Key Files
+- `README.md`: Overview, quick start, CLI, Docker, testing
+- `AGENTS.md`: AI agent & auditor guide, MCP config, security invariants
+- `COMMERCIAL_LICENSE.md`: Dual-license commercial agreement & tiers
+- `Dockerfile` / `docker-compose.yml`: Multi-stage Rust + Python non-root container & 2-node Compose
+- `src/sqlite_sync/engine.py`: Core `SyncEngine`
+- `src/sqlite_sync/transport/server.py`: Hardened FastAPI server + isolated `create_node_app()` + `/sync/agent-card`
+- `src/sqlite_sync/ext/node.py`: Unified FastAPI `SyncNode`
+- `src/sqlite_sync/mcp_server.py`: Stdio MCP JSON-RPC 2.0 server (`sqlite-sync mcp <db>`)
+- `src/sqlite_sync/licensing.py`: Offline HMAC-SHA256 commercial license key verifier
+- `src/sqlite_sync/rust_backend.py`: In-process `ctypes` Rust `cdylib` bridge (+ CLI & Python fallbacks)
+- `rust/sqlite-sync-rs/`: Pure-Rust crate (`rlib`, `cdylib`, CLI, C header `include/sqlite_sync_rs.h`)
+- `sdk/js/sqlite-sync-client.mjs`: Zero-dependency ESM JS client SDK
+
+## HTTP Endpoints
+- `GET /sync/health` — Liveness probe
+- `GET /sync/ready` — Readiness probe (`PRAGMA quick_check`)
+- `GET /sync/metrics` — Prometheus exposition metrics
+- `GET /sync/agent-card` — AI agent capability discovery JSON
+- `GET /sync/conflicts` — Authenticated unresolved conflicts list
+- `POST /sync/handshake` — Vector clock & schema migration exchange
+- `POST /sync/push` — Push signed/RBAC-authorized operations
+- `POST /sync/pull` — Paginated delta pull (`limit`, `has_more`)
+- `WS /ws/sync` — Authenticated real-time WebSocket sync
