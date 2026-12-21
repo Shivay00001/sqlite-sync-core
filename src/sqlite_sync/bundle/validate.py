@@ -5,12 +5,15 @@ All bundles are treated as untrusted input.
 Validation ensures integrity, schema compatibility, and well-formedness.
 """
 
+import re
 import sqlite3
 
 from sqlite_sync.bundle.format import BundleMetadata, metadata_from_row
 from sqlite_sync.utils.hashing import sha256_operations
 from sqlite_sync.errors import BundleError
-from sqlite_sync.config import OPERATION_TYPES
+from sqlite_sync.config import MAX_BUNDLE_OPERATIONS, OPERATION_TYPES, RESERVED_TABLE_NAMES
+
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 def validate_bundle(bundle_path: str, expected_schema_version: int) -> BundleMetadata:
@@ -152,7 +155,13 @@ def _verify_content_hash(
     )
     op_ids = [row[0] for row in cursor.fetchall()]
     
-    # Check operation count matches
+    # Check operation count matches and respects safety limit
+    if len(op_ids) > MAX_BUNDLE_OPERATIONS:
+        raise BundleError(
+            f"Bundle exceeds maximum allowed operations ({MAX_BUNDLE_OPERATIONS})",
+            bundle_path=bundle_path,
+            reason="too_many_operations",
+        )
     if len(op_ids) != metadata.op_count:
         raise BundleError(
             f"Operation count mismatch: metadata says {metadata.op_count}, "
@@ -173,13 +182,13 @@ def _verify_content_hash(
 
 
 def _validate_operations(conn: sqlite3.Connection, bundle_path: str) -> None:
-    """Validate operations are well-formed."""
+    """Validate operations are well-formed and target allowed tables."""
     cursor = conn.execute(
-        "SELECT op_id, device_id, op_type FROM bundle_operations"
+        "SELECT op_id, device_id, table_name, op_type, old_values, new_values FROM bundle_operations"
     )
     
     for row in cursor:
-        op_id, device_id, op_type = row
+        op_id, device_id, table_name, op_type, old_values, new_values = row
         
         # Check UUID lengths
         if len(op_id) != 16:
@@ -195,11 +204,36 @@ def _validate_operations(conn: sqlite3.Connection, bundle_path: str) -> None:
                 bundle_path=bundle_path,
                 reason="invalid_device_id",
             )
+
+        # Reject invalid/reserved target table names early
+        if (
+            not isinstance(table_name, str)
+            or not _IDENT_RE.match(table_name)
+            or table_name.lower() in RESERVED_TABLE_NAMES
+            or table_name.lower().startswith(("sqlite_", "sync_"))
+        ):
+            raise BundleError(
+                f"Invalid or reserved target table: {table_name!r}",
+                bundle_path=bundle_path,
+                reason="invalid_table_name",
+            )
         
-        # Check operation type
+        # Check operation type and payload requirements
         if op_type not in OPERATION_TYPES:
             raise BundleError(
                 f"Invalid operation type: {op_type}",
                 bundle_path=bundle_path,
                 reason="invalid_op_type",
+            )
+        if op_type == "INSERT" and new_values is None:
+            raise BundleError(
+                "INSERT operation missing new_values",
+                bundle_path=bundle_path,
+                reason="missing_new_values",
+            )
+        if op_type == "DELETE" and old_values is None:
+            raise BundleError(
+                "DELETE operation missing old_values",
+                bundle_path=bundle_path,
+                reason="missing_old_values",
             )

@@ -35,18 +35,24 @@ class HTTPTransport(TransportAdapter):
         base_url: str,
         device_id: bytes,
         auth_token: str | None = None,
-        timeout: float = 30.0
+        timeout: float = 30.0,
+        api_key: str | None = None,
     ):
         self._base_url = base_url.rstrip('/')
         self._device_id = device_id
         self._auth_token = auth_token
+        # Auto-detect per-device API keys (ssk_...) so callers passing auth_token="ssk_..." work seamlessly
+        self._api_key = api_key if api_key is not None else (
+            auth_token if (auth_token and auth_token.startswith("ssk_")) else None
+        )
         self._timeout = timeout
         self._connected = False
         self._remote_vc: dict[str, int] = {}
         self._local_vc: dict[str, int] = {}
+        self._remote_device_id: str | None = None
         self._client = httpx.AsyncClient(timeout=timeout)
         
-        # Initialize security manager for signing
+        # Initialize security manager for HMAC request signing
         signing_key = auth_token.encode() if auth_token else None
         self._security = SecurityManager(device_id, signing_key=signing_key)
     
@@ -71,6 +77,10 @@ class HTTPTransport(TransportAdapter):
     async def disconnect(self) -> None:
         self._connected = False
         await self._client.aclose()
+        try:
+            self._security.close()
+        except Exception:
+            pass
     
     def is_connected(self) -> bool:
         return self._connected
@@ -160,27 +170,25 @@ class HTTPTransport(TransportAdapter):
             raise
             
     async def _signed_request(self, method: str, url: str, json_data: dict) -> dict:
-        """Helper to send signed requests."""
-        # 1. Serialize to bytes ensuring determinism not strictly required for JSON 
-        # but required for signature matching.
-        # We use simple json.dumps. Server must verify partial raw body or same serialization.
-        # Ideally we sign the BYTES we send.
+        """Send an authenticated request using X-API-Key or HMAC-SHA256 signing."""
         body_bytes = json.dumps(json_data).encode("utf-8")
-        
-        # 2. Sign
-        # We treat the body as a "bundle" only for signing purposes
-        signed = self._security.sign_bundle(body_bytes)
-        
-        # 3. Construct headers
-        headers = {
-            "Content-Type": "application/json",
-            "X-Sync-Device-Id": self._device_id.hex(),
-            "X-Sync-Timestamp": str(signed.timestamp),
-            "X-Sync-Nonce": signed.nonce.hex(),
-            "X-Sync-Signature": signed.signature.hex(),
-        }
-        
-        # 4. Send
+
+        if self._api_key:
+            headers = {
+                "Content-Type": "application/json",
+                "X-API-Key": self._api_key,
+                "X-Sync-Device-Id": self._device_id.hex(),
+            }
+        else:
+            signed = self._security.sign_bundle(body_bytes)
+            headers = {
+                "Content-Type": "application/json",
+                "X-Sync-Device-Id": self._device_id.hex(),
+                "X-Sync-Timestamp": str(signed.timestamp),
+                "X-Sync-Nonce": signed.nonce.hex(),
+                "X-Sync-Signature": signed.signature.hex(),
+            }
+
         response = await self._client.request(
             method,
             url,

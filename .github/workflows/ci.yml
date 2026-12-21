@@ -89,3 +89,27 @@ jobs:
       with:
         name: dist
         path: dist/
+
+  rust:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust/sqlite-sync-rs
+    steps:
+    - uses: actions/checkout@v4
+    - uses: dtolnay/rust-toolchain@stable
+    - name: Run Rust unit tests
+      run: cargo test --verbose
+    - name: Build release binary and run self-test
+      run: |
+        cargo build --release
+        ./target/release/sqlite-sync-rs self-test
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Build Docker image
+      run: docker build -t sqlite-sync-core:ci .
+    - name: Smoke test Rust binary inside container
+      run: docker run --rm sqlite-sync-core:ci sqlite-sync-rs self-test

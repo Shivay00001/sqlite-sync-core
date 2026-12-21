@@ -40,7 +40,7 @@ class SyncNode:
         auth_token: Optional[str] = None,
         conflict_resolver: Optional[object] = None
     ):
-        self.engine = SyncEngine(db_path)
+        self.engine = SyncEngine(db_path, conflict_resolver=conflict_resolver)
         self.db_path = db_path
         self.device_id = self.engine.initialize()
         self.device_name = device_name
@@ -64,7 +64,8 @@ class SyncNode:
             engine=self.engine,
             discovery=self.discovery,
             config=SyncLoopConfig(interval_seconds=sync_interval),
-            auth_token=auth_token
+            auth_token=auth_token,
+            api_key=auth_token,
         )
         
         self._server_thread: Optional[threading.Thread] = None

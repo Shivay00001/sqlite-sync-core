@@ -364,3 +364,163 @@ class TestProductionAuthRBACAndLimits:
                 ).status_code
                 == 200
             )
+
+    def test_http_transport_api_key_auth_and_rbac(self):
+        """Real HTTPTransport with api_key/ssk_ auto-detection against live uvicorn + AuthManager."""
+        import socket
+        import uvicorn
+        import httpx
+        from sqlite_sync.transport.http_transport import HTTPTransport
+
+        def free_port() -> int:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                return s.getsockname()[1]
+
+        tmpdir = tempfile.mkdtemp()
+        db_path = os.path.join(tmpdir, "srv.db")
+        nonce_db = os.path.join(tmpdir, "nonces.db")
+        auth_db = os.path.join(tmpdir, "auth.db")
+        client_db = os.path.join(tmpdir, "cli.db")
+        secret = "live-api-key-secret"
+
+        old = (
+            server_mod.DB_PATH,
+            server_mod.SIGNING_SECRET,
+            server_mod.security_manager,
+            server_mod.rate_limiter,
+            server_mod.auth_manager,
+            server_mod._auth_conn,
+            dict(server_mod.app.dependency_overrides),
+        )
+        server = None
+        thread = None
+        try:
+            server_mod.DB_PATH = db_path
+            server_mod.SIGNING_SECRET = secret
+            server_mod.security_manager = SecurityManager(
+                device_id=b"live-srv-0000001",
+                signing_key=secret.encode(),
+                nonce_db_path=nonce_db,
+            )
+            server_mod.rate_limiter = server_mod.SlidingWindowRateLimiter(600)
+            server_mod.app.dependency_overrides.clear()
+            am = server_mod.init_auth_manager(auth_db)
+
+            with SyncEngine(db_path) as s_eng:
+                s_eng.initialize()
+                s_eng.connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
+                s_eng.enable_sync_for_table("items")
+                s_eng.connection.execute("INSERT INTO items VALUES (1, 'from-server')")
+
+            with SyncEngine(client_db) as c_eng:
+                c_id = c_eng.initialize()
+                c_eng.connection.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)")
+                c_eng.enable_sync_for_table("items")
+                c_eng.connection.execute("INSERT INTO items VALUES (2, 'from-client')")
+                ops = c_eng.get_new_operations()
+
+            ro_creds = am.create_api_key(c_id.hex(), DeviceRole.READ_ONLY)
+            rw_creds = am.create_api_key(c_id.hex(), DeviceRole.READ_WRITE)
+
+            port = free_port()
+            config = uvicorn.Config(server_mod.app, host="127.0.0.1", port=port, log_level="warning")
+            server = uvicorn.Server(config)
+            thread = threading.Thread(target=server.run, daemon=True)
+            thread.start()
+            deadline = time.time() + 10.0
+            while not server.started and time.time() < deadline:
+                time.sleep(0.05)
+            assert server.started
+
+            base_url = f"http://127.0.0.1:{port}"
+
+            async def run():
+                # 1. READ_ONLY key passed via auth_token (auto-detected ssk_ prefix)
+                ro_t = HTTPTransport(base_url, c_id, auth_token=ro_creds.api_key, timeout=5.0)
+                try:
+                    assert await ro_t.connect() is True
+                    await ro_t.exchange_vector_clock({}, 1)
+                    pulled = await ro_t.receive_operations()
+                    assert len(pulled) == 1
+                    with pytest.raises(httpx.HTTPStatusError) as exc_info:
+                        await ro_t.send_operations(ops)
+                    assert exc_info.value.response.status_code == 403
+                finally:
+                    await ro_t.disconnect()
+
+                # 2. READ_WRITE key passed via explicit api_key
+                rw_t = HTTPTransport(base_url, c_id, api_key=rw_creds.api_key, timeout=5.0)
+                try:
+                    assert await rw_t.connect() is True
+                    await rw_t.exchange_vector_clock({}, 1)
+                    accepted = await rw_t.send_operations(ops)
+                    assert accepted == 1
+                finally:
+                    await rw_t.disconnect()
+
+            asyncio.run(run())
+        finally:
+            if server is not None:
+                server.should_exit = True
+            if thread is not None:
+                thread.join(timeout=5)
+            if server_mod.security_manager is not old[2]:
+                server_mod.security_manager.close()
+            if server_mod._auth_conn is not None and server_mod._auth_conn is not old[5]:
+                server_mod._auth_conn.close()
+            (
+                server_mod.DB_PATH,
+                server_mod.SIGNING_SECRET,
+                server_mod.security_manager,
+                server_mod.rate_limiter,
+                server_mod.auth_manager,
+                server_mod._auth_conn,
+                old_overrides,
+            ) = old
+            server_mod.app.dependency_overrides.clear()
+            server_mod.app.dependency_overrides.update(old_overrides)
+            import shutil
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    def test_validate_bundle_rejects_reserved_table_and_missing_values(self):
+        """Tampered bundles targeting sync_* or missing INSERT new_values fail validation."""
+        import sqlite3
+        from sqlite_sync.bundle.format import get_bundle_schema_sql
+        from sqlite_sync.errors import BundleError
+        from sqlite_sync.utils.hashing import sha256_operations
+        from sqlite_sync.utils.uuid7 import generate_uuid_v7
+
+        def build_bundle(path: str, table_name: str, op_type: str, new_values, old_values):
+            conn = sqlite3.connect(path)
+            for sql in get_bundle_schema_sql():
+                conn.execute(sql)
+            op_id = generate_uuid_v7()
+            dev_id = generate_uuid_v7()
+            conn.execute(
+                "INSERT INTO bundle_operations VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    op_id, dev_id, None, "{}", f"100:0:{dev_id.hex()}",
+                    table_name, op_type, b"\x01", old_values, new_values,
+                    1, 100, 0, None,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO bundle_metadata VALUES (?,?,?,?,?,?)",
+                (generate_uuid_v7(), dev_id, 100, 1, 1, sha256_operations([op_id])),
+            )
+            conn.commit()
+            conn.close()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            b_reserved = os.path.join(tmpdir, "reserved.bundle")
+            build_bundle(b_reserved, "sync_metadata", "INSERT", b"\x80", None)
+            with pytest.raises(BundleError) as e1:
+                validate_bundle(b_reserved, 1)
+            assert e1.value.reason == "invalid_table_name"
+
+            b_missing = os.path.join(tmpdir, "missing.bundle")
+            build_bundle(b_missing, "notes", "INSERT", None, None)
+            with pytest.raises(BundleError) as e2:
+                validate_bundle(b_missing, 1)
+            assert e2.value.reason == "missing_new_values"

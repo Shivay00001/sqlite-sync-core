@@ -29,12 +29,14 @@ class MultiPeerSyncManager:
         engine: SyncEngine,
         discovery: UDPDiscovery,
         config: Optional[SyncLoopConfig] = None,
-        auth_token: Optional[str] = None
+        auth_token: Optional[str] = None,
+        api_key: Optional[str] = None,
     ):
         self._engine = engine
         self._discovery = discovery
         self._config = config or SyncLoopConfig()
         self._auth_token = auth_token
+        self._api_key = api_key
         
         self._active_loops: Dict[str, SyncLoop] = {} # device_id -> SyncLoop
         self._lock = asyncio.Lock()
@@ -109,7 +111,8 @@ class MultiPeerSyncManager:
             transport = HTTPTransport(
                 base_url=peer.url,
                 device_id=self._engine.device_id,
-                auth_token=self._auth_token
+                auth_token=self._auth_token,
+                api_key=self._api_key,
             )
             
             # Create and start loop
