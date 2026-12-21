@@ -649,10 +649,11 @@ def create_sync_server(
     def validate_request(f):
         @wraps(f)
         def wrapper(*args, **kwargs):
-            # Check API key if required
+            # Check API key if required (constant-time comparison)
             if require_auth:
-                api_key = request.headers.get('X-API-Key')
-                if not api_key or api_key not in valid_api_keys:
+                import hmac as _hmac
+                api_key = request.headers.get('X-API-Key') or ""
+                if not api_key or not any(_hmac.compare_digest(api_key, k) for k in valid_api_keys):
                     return jsonify({"error": "Unauthorized", "code": "AUTH_REQUIRED"}), 401
             
             # Check rate limit
@@ -678,8 +679,21 @@ def create_sync_server(
         return jsonify({
             "status": "ok",
             "timestamp": int(time.time()),
-            "version": "1.0.0"
+            "version": "0.7.1"
         })
+
+    @app.route("/sync/ready", methods=["GET"])
+    def ready():
+        """Readiness check verifying SQLite database connectivity."""
+        try:
+            conn = server._pool.get_connection()
+            res = conn.execute("PRAGMA quick_check").fetchone()
+            if not res or res[0] != "ok":
+                return jsonify({"status": "not_ready", "reason": "integrity_check_failed"}), 503
+            return jsonify({"status": "ready", "service": "sqlite-sync-relay"})
+        except Exception as exc:
+            logger.error(f"Readiness check failed: {exc}")
+            return jsonify({"status": "not_ready", "reason": "database_unavailable"}), 503
     
     @app.route("/sync/register", methods=["POST"])
     @validate_request
@@ -802,10 +816,18 @@ def run_server(
     db_path: str = "sync_server.db",
     debug: bool = False,
     p2p_mode: bool = False,
-    p2p_db_path: str | None = None
+    p2p_db_path: str | None = None,
+    require_auth: bool = False,
+    api_keys: list[str] | None = None,
 ):
     """Run the production sync server."""
-    app = create_sync_server(db_path=db_path, p2p_mode=p2p_mode, p2p_db_path=p2p_db_path)
+    app = create_sync_server(
+        db_path=db_path,
+        p2p_mode=p2p_mode,
+        p2p_db_path=p2p_db_path,
+        require_auth=require_auth,
+        api_keys=api_keys,
+    )
     print(f"Starting production sync server on http://{host}:{port}")
     print(f"Database: {db_path}")
     app.run(host=host, port=port, debug=debug, threaded=True)

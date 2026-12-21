@@ -1,17 +1,20 @@
 import hmac
 import os
 import logging
+import sqlite3
 import threading
 import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from typing import List, Optional, Dict, Any
 from fastapi import FastAPI, HTTPException, Depends, Header, Request, status, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel
 
 from sqlite_sync.config import MAX_BUNDLE_OPERATIONS
 from sqlite_sync.engine import SyncEngine
+from sqlite_sync.ext.server.auth import AuthManager, DeviceRole
 from sqlite_sync.log.operations import SyncOperation
 from sqlite_sync.metrics import get_registry, sync_operations_total, sync_conflicts_total
 from sqlite_sync.security import SecurityManager, SignedBundle
@@ -44,21 +47,62 @@ SIGNING_SECRET = os.environ.get("SQLITE_SYNC_SIGNING_SECRET", "change-me-in-prod
 SERVER_DEVICE_ID = os.environ.get("SQLITE_SYNC_SERVER_ID", "server-001").encode()
 SYNC_ENV = os.environ.get("SQLITE_SYNC_ENV", "development").lower()
 RATE_LIMIT_RPM = int(os.environ.get("SQLITE_SYNC_RATE_LIMIT_RPM", "600"))
+MAX_BODY_BYTES = int(os.environ.get("SQLITE_SYNC_MAX_BODY_BYTES", str(16 * 1024 * 1024)))
 MAX_PULL_LIMIT = 10_000
+AUTH_DB_PATH = os.environ.get("SQLITE_SYNC_AUTH_DB_PATH", "")
+CORS_ORIGINS = [
+    o.strip() for o in os.environ.get("SQLITE_SYNC_CORS_ORIGINS", "").split(",") if o.strip()
+]
+
+# Optional per-device AuthManager (API keys / JWT / RBAC)
+auth_manager: Optional[AuthManager] = None
+_auth_conn: Optional[sqlite3.Connection] = None
+
+
+def init_auth_manager(db_path: str) -> AuthManager:
+    global auth_manager, _auth_conn
+    if _auth_conn is not None:
+        _auth_conn.close()
+    _auth_conn = sqlite3.connect(db_path, check_same_thread=False)
+    auth_manager = AuthManager(_auth_conn, jwt_secret=SIGNING_SECRET.encode(), require_approval=False)
+    return auth_manager
 
 
 class SlidingWindowRateLimiter:
-    """Thread-safe per-key sliding-window rate limiter (requests per minute)."""
+    """Thread-safe per-key sliding-window rate limiter with idle bucket pruning."""
 
-    def __init__(self, requests_per_minute: int = 600):
+    def __init__(self, requests_per_minute: int = 600, max_buckets: int = 10_000):
         self.rpm = max(1, requests_per_minute)
+        self.max_buckets = max(1, max_buckets)
         self._hits: Dict[str, deque[float]] = defaultdict(deque)
         self._lock = threading.Lock()
+        self._ops_since_prune = 0
+
+    def _prune_locked(self, cutoff: float) -> None:
+        stale_keys = [k for k, dq in self._hits.items() if not dq or dq[-1] <= cutoff]
+        for k in stale_keys:
+            del self._hits[k]
+        # Hard cap safeguard against cardinality exhaustion
+        if len(self._hits) > self.max_buckets:
+            overflow = len(self._hits) - self.max_buckets
+            for k in list(self._hits.keys())[:overflow]:
+                del self._hits[k]
 
     def allow(self, key: str) -> tuple[bool, int]:
         now = time.monotonic()
         cutoff = now - 60.0
         with self._lock:
+            self._ops_since_prune += 1
+            if self._ops_since_prune >= 200 or (
+                key not in self._hits and len(self._hits) >= self.max_buckets
+            ):
+                self._prune_locked(cutoff)
+                self._ops_since_prune = 0
+                if key not in self._hits and len(self._hits) >= self.max_buckets:
+                    overflow = len(self._hits) - self.max_buckets + 1
+                    for k in list(self._hits.keys())[:overflow]:
+                        del self._hits[k]
+
             bucket = self._hits[key]
             while bucket and bucket[0] <= cutoff:
                 bucket.popleft()
@@ -67,6 +111,10 @@ class SlidingWindowRateLimiter:
                 return False, retry_after
             bucket.append(now)
             return True, 0
+
+    def bucket_count(self) -> int:
+        with self._lock:
+            return len(self._hits)
 
 
 rate_limiter = SlidingWindowRateLimiter(RATE_LIMIT_RPM)
@@ -78,6 +126,8 @@ async def lifespan(_app: FastAPI):
         raise RuntimeError(
             "Refusing to start in production with default SQLITE_SYNC_SIGNING_SECRET"
         )
+    if AUTH_DB_PATH and auth_manager is None:
+        init_auth_manager(AUTH_DB_PATH)
     logger.info(f"Starting Sync Server (env={SYNC_ENV}) with DB: {DB_PATH}")
     try:
         with SyncEngine(DB_PATH) as engine:
@@ -88,9 +138,38 @@ async def lifespan(_app: FastAPI):
         yield
     finally:
         security_manager.close()
+        if _auth_conn is not None:
+            _auth_conn.close()
 
 
 app = FastAPI(title="SQLite Sync Server", lifespan=lifespan)
+
+if CORS_ORIGINS:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=CORS_ORIGINS,
+        allow_credentials=True,
+        allow_methods=["GET", "POST"],
+        allow_headers=["*"],
+    )
+
+
+@app.middleware("http")
+async def limit_request_body_size(request: Request, call_next):
+    content_length = request.headers.get("content-length")
+    if content_length:
+        try:
+            if int(content_length) > MAX_BODY_BYTES:
+                return JSONResponse(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    content={"detail": f"Request body exceeds limit of {MAX_BODY_BYTES} bytes"},
+                )
+        except ValueError:
+            return JSONResponse(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                content={"detail": "Invalid Content-Length header"},
+            )
+    return await call_next(request)
 
 # Initialize Security Manager
 security_manager = SecurityManager(
@@ -111,17 +190,51 @@ def get_engine() -> SyncEngine:
 
 async def verify_request(
     request: Request,
-    x_sync_device_id: str = Header(..., alias="X-Sync-Device-Id"),
-    x_sync_timestamp: str = Header(..., alias="X-Sync-Timestamp"),
-    x_sync_nonce: str = Header(..., alias="X-Sync-Nonce"),
-    x_sync_signature: str = Header(..., alias="X-Sync-Signature"),
-):
+    x_api_key: Optional[str] = Header(None, alias="X-API-Key"),
+    x_sync_device_id: Optional[str] = Header(None, alias="X-Sync-Device-Id"),
+    x_sync_timestamp: Optional[str] = Header(None, alias="X-Sync-Timestamp"),
+    x_sync_nonce: Optional[str] = Header(None, alias="X-Sync-Nonce"),
+    x_sync_signature: Optional[str] = Header(None, alias="X-Sync-Signature"),
+) -> dict[str, Any]:
     """
-    Verify request signature and replay protection.
-    
-    All state-changing endpoints must use this dependency.
+    Verify request using EITHER:
+    1. Per-device API key (`X-API-Key`) via AuthManager with RBAC role binding, OR
+    2. Shared-secret HMAC request signing (`X-Sync-*` headers) with replay protection.
     """
     try:
+        # Path 1: Per-device API key authentication + RBAC
+        if x_api_key is not None:
+            if auth_manager is None:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="API key authentication is not configured",
+                )
+            auth_res = auth_manager.authenticate_api_key(x_api_key)
+            if not auth_res.authenticated or not auth_res.device_id:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Invalid or revoked API key",
+                )
+            allowed, retry_after = rate_limiter.allow(auth_res.device_id)
+            if not allowed:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Rate limit exceeded",
+                    headers={"Retry-After": str(retry_after)},
+                )
+            return {
+                "auth_type": "api_key",
+                "device_id": auth_res.device_id,
+                "role": auth_res.role,
+            }
+
+        # Path 2: HMAC-SHA256 request signing + persistent nonce replay check
+        if not all([x_sync_device_id, x_sync_timestamp, x_sync_nonce, x_sync_signature]):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication headers required",
+            )
+
         # 0. Rate limiting
         allowed, retry_after = rate_limiter.allow(x_sync_device_id)
         if not allowed:
@@ -131,11 +244,15 @@ async def verify_request(
                 headers={"Retry-After": str(retry_after)},
             )
 
-        # 1. Read raw body
+        # 1. Read raw body (with hard size guard)
         body_bytes = await request.body()
+        if len(body_bytes) > MAX_BODY_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"Request body exceeds limit of {MAX_BODY_BYTES} bytes",
+            )
         
         # 2. Reconstruct SignedBundle
-        # We assume the signature type is HMAC for now as per minimal config
         bundle = SignedBundle(
             bundle_data=body_bytes,
             signature=bytes.fromhex(x_sync_signature),
@@ -146,8 +263,6 @@ async def verify_request(
         )
         
         # 3. Verify
-        # We reuse the global SIGNING_SECRET for all devices (shared secret model)
-        # In a more advanced setup, we'd lookup per-device keys.
         if not security_manager.verify_signature(bundle):
             logger.warning(f"Invalid signature from {x_sync_device_id}")
             raise HTTPException(
@@ -155,7 +270,11 @@ async def verify_request(
                 detail="Invalid signature or replay detected"
             )
             
-        return True
+        return {
+            "auth_type": "hmac",
+            "device_id": x_sync_device_id,
+            "role": DeviceRole.READ_WRITE,
+        }
         
     except ValueError:
         raise HTTPException(
@@ -274,15 +393,49 @@ async def handshake(request: HandshakeRequest, engine: SyncEngine = Depends(get_
         raise HTTPException(status_code=500, detail="Internal Sync Error")
 
 
-@app.post("/sync/push", dependencies=[Depends(verify_request)])
+@app.get("/sync/conflicts")
+async def list_conflicts(
+    _auth: dict[str, Any] = Depends(verify_request),
+    engine: SyncEngine = Depends(get_engine),
+):
+    """List unresolved conflicts for operator or client inspection."""
+    try:
+        with engine:
+            conflicts = engine.get_unresolved_conflicts()
+            return {
+                "count": len(conflicts),
+                "conflicts": [
+                    {
+                        "conflict_id": c.conflict_id.hex(),
+                        "table_name": c.table_name,
+                        "row_pk": c.row_pk.hex(),
+                        "local_op_id": c.local_op_id.hex(),
+                        "remote_op_id": c.remote_op_id.hex(),
+                        "detected_at": c.detected_at,
+                    }
+                    for c in conflicts
+                ],
+            }
+    except Exception as e:
+        logger.exception(f"Conflicts query failed: {e}")
+        raise HTTPException(status_code=500, detail="Internal Sync Error")
+
+
+@app.post("/sync/push")
 async def push_operations(
     request: PushRequest,
-    x_sync_device_id: str = Header(..., alias="X-Sync-Device-Id"),
+    auth: dict[str, Any] = Depends(verify_request),
     engine: SyncEngine = Depends(get_engine),
 ):
     """Receive operations from a client."""
     try:
-        if not hmac.compare_digest(request.device_id.lower(), x_sync_device_id.lower()):
+        role = auth.get("role")
+        if role not in (DeviceRole.READ_WRITE, DeviceRole.ADMIN):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Write permission required for push",
+            )
+        if not hmac.compare_digest(request.device_id.lower(), auth["device_id"].lower()):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Device ID mismatch",
@@ -342,15 +495,15 @@ async def push_operations(
         logger.exception(f"Push failed: {e}")
         raise HTTPException(status_code=500, detail="Internal Sync Error")
 
-@app.post("/sync/pull", dependencies=[Depends(verify_request)])
+@app.post("/sync/pull")
 async def pull_operations(
     request: PullRequest,
-    x_sync_device_id: str = Header(..., alias="X-Sync-Device-Id"),
+    auth: dict[str, Any] = Depends(verify_request),
     engine: SyncEngine = Depends(get_engine),
 ):
     """Send operations to a client."""
     try:
-        if not hmac.compare_digest(request.device_id.lower(), x_sync_device_id.lower()):
+        if not hmac.compare_digest(request.device_id.lower(), auth["device_id"].lower()):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Device ID mismatch",
@@ -461,6 +614,7 @@ async def websocket_sync(websocket: WebSocket):
     """
     device_id = None
     authenticated = False
+    ws_role = DeviceRole.READ_WRITE
     engine = None
     
     try:
@@ -480,8 +634,19 @@ async def websocket_sync(websocket: WebSocket):
                 device_id = message.get("device_id", "unknown")
                 auth_token = message.get("auth_token") or ""
                 
-                # Constant-time mandatory shared-secret verification
-                if not hmac.compare_digest(auth_token.encode(), SIGNING_SECRET.encode()):
+                # Authenticate via shared secret OR per-device API key
+                auth_ok = hmac.compare_digest(auth_token.encode(), SIGNING_SECRET.encode())
+                if auth_ok:
+                    ws_role = DeviceRole.READ_WRITE
+                elif auth_manager is not None and auth_token.startswith("ssk_"):
+                    api_res = auth_manager.authenticate_api_key(auth_token)
+                    if api_res.authenticated and api_res.device_id and hmac.compare_digest(
+                        device_id.lower(), api_res.device_id.lower()
+                    ):
+                        auth_ok = True
+                        ws_role = api_res.role or DeviceRole.READ_ONLY
+
+                if not auth_ok:
                     await websocket.send_json({
                         "type": "error",
                         "message": "Authentication failed"
@@ -530,6 +695,21 @@ async def websocket_sync(websocket: WebSocket):
             
             # Handle push (receive operations from client)
             elif msg_type == "push":
+                if ws_role not in (DeviceRole.READ_WRITE, DeviceRole.ADMIN):
+                    await websocket.send_json({
+                        "type": "error",
+                        "message": "Write permission required for push"
+                    })
+                    continue
+
+                raw_dev_id = message.get("device_id") or device_id or ""
+                if not device_id or not hmac.compare_digest(raw_dev_id.lower(), device_id.lower()):
+                    await websocket.send_json({
+                        "type": "error",
+                        "message": "Device ID mismatch"
+                    })
+                    continue
+
                 if not engine:
                     engine = get_engine()
                 
@@ -543,7 +723,6 @@ async def websocket_sync(websocket: WebSocket):
                 ops = [deserialize_operation(op) for op in operations_data]
                 
                 with engine:
-                    raw_dev_id = message.get("device_id") or device_id or "0" * 32
                     try:
                         source_device_id = bytes.fromhex(raw_dev_id)
                         if len(source_device_id) != 16:
@@ -582,11 +761,26 @@ async def websocket_sync(websocket: WebSocket):
             
             # Handle conflict resolution
             elif msg_type == "conflict":
+                if ws_role not in (DeviceRole.READ_WRITE, DeviceRole.ADMIN):
+                    await websocket.send_json({
+                        "type": "error",
+                        "message": "Write permission required for conflict resolution"
+                    })
+                    continue
+                conflict_id = message.get("conflict_id") or ""
+                resolution = message.get("resolution")  # "local" or "remote"
+                if (
+                    not isinstance(conflict_id, str)
+                    or len(conflict_id) != 32
+                    or resolution not in ("local", "remote")
+                ):
+                    await websocket.send_json({
+                        "type": "error",
+                        "message": "Invalid conflict_id or resolution"
+                    })
+                    continue
                 if not engine:
                     engine = get_engine()
-                
-                conflict_id = message.get("conflict_id")
-                resolution = message.get("resolution")  # "local" or "remote"
                 
                 try:
                     with engine:
@@ -596,10 +790,16 @@ async def websocket_sync(websocket: WebSocket):
                             "status": "resolved",
                             "conflict_id": conflict_id
                         })
-                except Exception as e:
+                except ValueError as e:
                     await websocket.send_json({
                         "type": "error",
                         "message": f"Conflict resolution failed: {e}"
+                    })
+                except Exception as e:
+                    logger.exception(f"WS conflict resolution error: {e}")
+                    await websocket.send_json({
+                        "type": "error",
+                        "message": "Internal Sync Error"
                     })
             
             # Handle acknowledgment

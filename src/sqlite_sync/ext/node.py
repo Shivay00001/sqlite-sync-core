@@ -87,7 +87,9 @@ class SyncNode:
                 "db_path": f"{self.device_name}_server_registry.db", 
                 "debug": False,
                 "p2p_mode": True,
-                "p2p_db_path": self.db_path
+                "p2p_db_path": self.db_path,
+                "require_auth": bool(self.auth_token),
+                "api_keys": [self.auth_token] if self.auth_token else None,
             },
             daemon=True
         )

@@ -38,17 +38,40 @@ class MultiPeerSyncManager:
         
         self._active_loops: Dict[str, SyncLoop] = {} # device_id -> SyncLoop
         self._lock = asyncio.Lock()
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._running = False
+
+    def _dispatch_coro(self, coro) -> None:
+        """Schedule an async callback safely from either the event loop or a worker thread."""
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            coro.close()
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            loop.create_task(coro)
+        else:
+            asyncio.run_coroutine_threadsafe(coro, loop)
+
+    def _on_peer_discovered_sync(self, peer: Peer) -> None:
+        self._dispatch_coro(self._on_peer_discovered(peer))
+
+    def _on_peer_lost_sync(self, peer: Peer) -> None:
+        self._dispatch_coro(self._on_peer_lost(peer))
 
     async def start(self):
         """Start the manager and hook into discovery."""
         if self._running:
             return
         self._running = True
+        self._loop = asyncio.get_running_loop()
         
-        # Hook into discovery events
-        self._discovery.on_peer_discovered(self._on_peer_discovered)
-        self._discovery.on_peer_lost(self._on_peer_lost)
+        # Hook into discovery events with thread-safe coroutine scheduling
+        self._discovery.on_peer_discovered(self._on_peer_discovered_sync)
+        self._discovery.on_peer_lost(self._on_peer_lost_sync)
         
         # Initial check for already discovered peers
         for peer in self._discovery.get_available_peers():
