@@ -9,7 +9,10 @@ use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::slice;
 
-use crate::{generate_uuid_v7, sha256_operations, VectorClock};
+use crate::{
+    ed25519_public_key, ed25519_sign, ed25519_verify, generate_uuid_v7, sha256_operations,
+    VectorClock,
+};
 
 /// Write a 16-byte time-ordered UUIDv7 into `out_16`.
 /// Returns `0` on success, `-1` if `out_16` is null.
@@ -124,6 +127,82 @@ pub extern "C" fn ssrs_vc_compare(vc1_json: *const c_char, vc2_json: *const c_ch
     }
 }
 
+/// Derive the 32-byte compressed Ed25519 public key from a 32-byte private seed.
+/// Returns `0` on success, `-1` if either pointer is null.
+#[no_mangle]
+pub extern "C" fn ssrs_ed25519_pubkey(seed_32: *const u8, out_pub_32: *mut u8) -> i32 {
+    if seed_32.is_null() || out_pub_32.is_null() {
+        return -1;
+    }
+    let mut seed = [0u8; 32];
+    unsafe {
+        std::ptr::copy_nonoverlapping(seed_32, seed.as_mut_ptr(), 32);
+    }
+    let pk = ed25519_public_key(&seed);
+    unsafe {
+        std::ptr::copy_nonoverlapping(pk.as_ptr(), out_pub_32, 32);
+    }
+    0
+}
+
+/// Sign `msg_len` bytes using RFC 8032 Ed25519 with a 32-byte private seed.
+/// Writes 64-byte signature into `out_sig_64`. Returns `0` on success, `-1` on error.
+#[no_mangle]
+pub extern "C" fn ssrs_ed25519_sign(
+    seed_32: *const u8,
+    msg_ptr: *const u8,
+    msg_len: usize,
+    out_sig_64: *mut u8,
+) -> i32 {
+    if seed_32.is_null() || out_sig_64.is_null() || (msg_len > 0 && msg_ptr.is_null()) {
+        return -1;
+    }
+    let mut seed = [0u8; 32];
+    unsafe {
+        std::ptr::copy_nonoverlapping(seed_32, seed.as_mut_ptr(), 32);
+    }
+    let msg = if msg_len == 0 {
+        &[]
+    } else {
+        unsafe { slice::from_raw_parts(msg_ptr, msg_len) }
+    };
+    let sig = ed25519_sign(&seed, msg);
+    unsafe {
+        std::ptr::copy_nonoverlapping(sig.as_ptr(), out_sig_64, 64);
+    }
+    0
+}
+
+/// Strictly verify an RFC 8032 Ed25519 signature.
+/// Returns `0` if valid, `1` if invalid signature/encoding, `-1` on null pointers.
+#[no_mangle]
+pub extern "C" fn ssrs_ed25519_verify(
+    pub_32: *const u8,
+    msg_ptr: *const u8,
+    msg_len: usize,
+    sig_64: *const u8,
+) -> i32 {
+    if pub_32.is_null() || sig_64.is_null() || (msg_len > 0 && msg_ptr.is_null()) {
+        return -1;
+    }
+    let mut pk = [0u8; 32];
+    let mut sig = [0u8; 64];
+    unsafe {
+        std::ptr::copy_nonoverlapping(pub_32, pk.as_mut_ptr(), 32);
+        std::ptr::copy_nonoverlapping(sig_64, sig.as_mut_ptr(), 64);
+    }
+    let msg = if msg_len == 0 {
+        &[]
+    } else {
+        unsafe { slice::from_raw_parts(msg_ptr, msg_len) }
+    };
+    if ed25519_verify(&pk, msg, &sig) {
+        0
+    } else {
+        1
+    }
+}
+
 /// Release a string returned by `ssrs_vc_merge`. Safe to call with NULL.
 #[no_mangle]
 pub extern "C" fn ssrs_free_string(ptr: *mut c_char) {
@@ -171,6 +250,25 @@ mod tests {
         assert_eq!(
             merged,
             "{\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\": 2, \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\": 1}"
+        );
+
+        let seed = [0x42u8; 32];
+        let mut pk = [0u8; 32];
+        let mut sig = [0u8; 64];
+        let msg = b"audit-head-hash";
+        assert_eq!(ssrs_ed25519_pubkey(seed.as_ptr(), pk.as_mut_ptr()), 0);
+        assert_eq!(
+            ssrs_ed25519_sign(seed.as_ptr(), msg.as_ptr(), msg.len(), sig.as_mut_ptr()),
+            0
+        );
+        assert_eq!(
+            ssrs_ed25519_verify(pk.as_ptr(), msg.as_ptr(), msg.len(), sig.as_ptr()),
+            0
+        );
+        sig[10] ^= 0x01;
+        assert_eq!(
+            ssrs_ed25519_verify(pk.as_ptr(), msg.as_ptr(), msg.len(), sig.as_ptr()),
+            1
         );
     }
 }

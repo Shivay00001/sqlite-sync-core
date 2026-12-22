@@ -283,14 +283,51 @@ class SyncEngine:
         from sqlite_sync.audit.integrity_chain import AuditChainManager
         return AuditChainManager(self.connection).verify_chain()
 
-    def export_compliance_report(
-        self, signing_secret: bytes | str | None = None, seal_first: bool = True
+    def anchor_audit_chain(
+        self,
+        anchor_path: str | None = None,
+        ed25519_seed: bytes | str | None = None,
+        webhook_url: str | None = None,
+        post_fn: Any = None,
+        seal_first: bool = True,
     ) -> dict[str, Any]:
-        """Export an auditable, optionally HMAC-SHA256 signed compliance certificate."""
+        """Anchor the current audit chain head externally (append-only JSONL / webhook)."""
+        from sqlite_sync.audit.integrity_chain import AuditChainManager
+        return AuditChainManager(self.connection).anchor_chain(
+            device_id_hex=self.device_id.hex(),
+            anchor_path=anchor_path,
+            ed25519_seed=ed25519_seed,
+            webhook_url=webhook_url,
+            post_fn=post_fn,
+            seal_first=seal_first,
+        )
+
+    def verify_audit_anchor(
+        self,
+        anchor_receipt_or_path: dict[str, Any] | str,
+        expected_public_key: bytes | str | None = None,
+    ) -> Any:
+        """Verify internal hash chain integrity AND external anchor checkpoint(s)."""
+        from sqlite_sync.audit.integrity_chain import AuditChainManager
+        return AuditChainManager(self.connection).verify_against_anchor(
+            anchor_receipt_or_path=anchor_receipt_or_path,
+            expected_public_key=expected_public_key,
+        )
+
+    def export_compliance_report(
+        self,
+        signing_secret: bytes | str | None = None,
+        ed25519_seed: bytes | str | None = None,
+        anchor_receipt: dict[str, Any] | None = None,
+        seal_first: bool = True,
+    ) -> dict[str, Any]:
+        """Export an auditable compliance certificate (Ed25519 asymmetric or HMAC-SHA256)."""
         from sqlite_sync.audit.integrity_chain import AuditChainManager
         return AuditChainManager(self.connection).export_compliance_report(
             device_id_hex=self.device_id.hex(),
             signing_secret=signing_secret,
+            ed25519_seed=ed25519_seed,
+            anchor_receipt=anchor_receipt,
             seal_first=seal_first,
         )
 

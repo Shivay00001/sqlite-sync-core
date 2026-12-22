@@ -96,6 +96,26 @@ def _load_cdll() -> ctypes.CDLL | None:
         lib.ssrs_free_string.argtypes = [ctypes.c_void_p]
         lib.ssrs_free_string.restype = None
 
+        if hasattr(lib, "ssrs_ed25519_pubkey"):
+            lib.ssrs_ed25519_pubkey.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            lib.ssrs_ed25519_pubkey.restype = ctypes.c_int
+
+            lib.ssrs_ed25519_sign.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_void_p,
+            ]
+            lib.ssrs_ed25519_sign.restype = ctypes.c_int
+
+            lib.ssrs_ed25519_verify.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_void_p,
+            ]
+            lib.ssrs_ed25519_verify.restype = ctypes.c_int
+
         _LIB_CACHE[lib_path] = lib
         return lib
     except OSError:
@@ -260,3 +280,110 @@ def vc_compare(vc1_json: str, vc2_json: str) -> str:
     if vector_clock_dominates(vc2, vc1):
         return "dominated"
     return "concurrent"
+
+
+def _normalize_bytes(val: bytes | str, expected_len: int, name: str) -> bytes:
+    raw = bytes.fromhex(val) if isinstance(val, str) else bytes(val)
+    if len(raw) != expected_len:
+        raise ValueError(f"{name} must be {expected_len} bytes, got {len(raw)}")
+    return raw
+
+
+def ed25519_generate_keypair() -> tuple[bytes, bytes]:
+    """Generate a random RFC 8032 Ed25519 `(seed_32, public_key_32)` keypair."""
+    seed = os.urandom(32)
+    return seed, ed25519_public_key(seed)
+
+
+def ed25519_public_key(seed_32: bytes | str) -> bytes:
+    """Derive a 32-byte compressed Ed25519 public key from a 32-byte seed."""
+    seed = _normalize_bytes(seed_32, 32, "Ed25519 seed")
+    lib = _load_cdll()
+    if lib is not None and hasattr(lib, "ssrs_ed25519_pubkey"):
+        out = ctypes.create_string_buffer(32)
+        if lib.ssrs_ed25519_pubkey(seed, out) == 0:
+            return out.raw
+
+    out_hex = _run_rust(["ed25519-pubkey", seed.hex()])
+    if out_hex and len(out_hex) == 64:
+        return bytes.fromhex(out_hex)
+
+    try:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+        pk = Ed25519PrivateKey.from_private_bytes(seed).public_key()
+        return pk.public_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PublicFormat.Raw,
+        )
+    except ImportError as exc:
+        raise RuntimeError(
+            "Ed25519 requires compiled sqlite-sync-rs library/CLI or the `cryptography` package."
+        ) from exc
+
+
+def ed25519_sign(seed_32: bytes | str, message: bytes) -> bytes:
+    """Sign `message` using RFC 8032 Ed25519, returning a 64-byte signature."""
+    seed = _normalize_bytes(seed_32, 32, "Ed25519 seed")
+    msg = bytes(message)
+    lib = _load_cdll()
+    if lib is not None and hasattr(lib, "ssrs_ed25519_sign"):
+        out = ctypes.create_string_buffer(64)
+        msg_ptr = msg if msg else ctypes.c_char_p(b"")
+        if lib.ssrs_ed25519_sign(seed, msg_ptr, len(msg), out) == 0:
+            return out.raw
+
+    out_hex = _run_rust(["ed25519-sign", seed.hex(), msg.hex()])
+    if out_hex and len(out_hex) == 128:
+        return bytes.fromhex(out_hex)
+
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+        return Ed25519PrivateKey.from_private_bytes(seed).sign(msg)
+    except ImportError as exc:
+        raise RuntimeError(
+            "Ed25519 requires compiled sqlite-sync-rs library/CLI or the `cryptography` package."
+        ) from exc
+
+
+def ed25519_verify(public_key_32: bytes | str, message: bytes, signature_64: bytes | str) -> bool:
+    """Strictly verify an RFC 8032 Ed25519 signature."""
+    try:
+        pk = _normalize_bytes(public_key_32, 32, "Ed25519 public key")
+        sig = _normalize_bytes(signature_64, 64, "Ed25519 signature")
+    except ValueError:
+        return False
+    msg = bytes(message)
+
+    lib = _load_cdll()
+    if lib is not None and hasattr(lib, "ssrs_ed25519_verify"):
+        msg_ptr = msg if msg else ctypes.c_char_p(b"")
+        return lib.ssrs_ed25519_verify(pk, msg_ptr, len(msg), sig) == 0
+
+    binary = find_rust_binary()
+    if binary:
+        try:
+            res = subprocess.run(
+                [binary, "ed25519-verify", pk.hex(), msg.hex(), sig.hex()],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+            )
+            return res.returncode == 0 and res.stdout.strip() == "valid"
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    try:
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+        Ed25519PublicKey.from_public_bytes(pk).verify(sig, msg)
+        return True
+    except InvalidSignature:
+        return False
+    except ImportError as exc:
+        raise RuntimeError(
+            "Ed25519 requires compiled sqlite-sync-rs library/CLI or the `cryptography` package."
+        ) from exc

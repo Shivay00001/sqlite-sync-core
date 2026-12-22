@@ -96,3 +96,6 @@ trace.txt
 # Rust build artifacts
 rust/*/target/
 rust/target/
+
+# Local demo outputs
+demo_output/

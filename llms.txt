@@ -11,7 +11,9 @@
 - `src/sqlite_sync/transport/server.py`: Hardened FastAPI server + isolated `create_node_app()` + `/sync/agent-card`
 - `src/sqlite_sync/ext/node.py`: Unified FastAPI `SyncNode`
 - `src/sqlite_sync/mcp_server.py`: Stdio MCP JSON-RPC 2.0 server (`sqlite-sync mcp <db>`)
-- `src/sqlite_sync/licensing.py`: Offline HMAC-SHA256 commercial license key verifier
+- `src/sqlite_sync/licensing.py`: Offline commercial license verifier (`SSLC2.*` Ed25519 public-key & legacy `SSLC.*` HMAC-SHA256)
+- `src/sqlite_sync/audit/integrity_chain.py`: SHA-256 audit chain + Ed25519 certificates + external hash anchoring
+- `examples/car_pdi_demo.py`: Runnable 2-minute Car-PDI offline sync & tamper-detection demo
 - `src/sqlite_sync/rust_backend.py`: In-process `ctypes` Rust `cdylib` bridge (+ CLI & Python fallbacks)
 - `rust/sqlite-sync-rs/`: Pure-Rust crate (`rlib`, `cdylib`, CLI, C header `include/sqlite_sync_rs.h`)
 - `sdk/js/sqlite-sync-client.mjs`: Zero-dependency ESM JS client SDK
@@ -23,7 +25,7 @@
 - `GET /sync/agent-card` — AI agent capability discovery JSON
 - `GET /sync/conflicts` — Authenticated unresolved conflicts list
 - `GET /sync/audit/verify` — Seal & verify tamper-evident SHA-256 audit hash chain
-- `GET /sync/audit/export` — Export HMAC-SHA256 signed compliance certificate JSON
+- `GET /sync/audit/export` — Export Ed25519 (when `SQLITE_SYNC_AUDIT_ED25519_SEED` set) or HMAC-SHA256 signed compliance certificate JSON (auto-anchors if `SQLITE_SYNC_AUDIT_ANCHOR_FILE` set)
 - `POST /sync/handshake` — Vector clock & schema migration exchange
 - `POST /sync/push` — Push signed/RBAC-authorized operations
 - `POST /sync/pull` — Paginated delta pull (`limit`, `has_more`)

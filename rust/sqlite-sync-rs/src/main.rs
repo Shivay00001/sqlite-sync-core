@@ -2,7 +2,8 @@ use std::env;
 use std::process;
 
 use sqlite_sync_rs::{
-    bytes_to_hex, generate_uuid_v7, hex_to_bytes, sha256_operations, HLClock, Hlc, VectorClock,
+    bytes_to_hex, ed25519_public_key, ed25519_sign, ed25519_verify, generate_uuid_v7,
+    hex_to_bytes, sha256_operations, HLClock, Hlc, VectorClock,
 };
 
 fn usage() {
@@ -15,6 +16,9 @@ fn usage() {
            sqlite-sync-rs vc-merge <vc1-json> <vc2-json>\n\
            sqlite-sync-rs vc-compare <vc1-json> <vc2-json>\n\
            sqlite-sync-rs hash-ops <op-id-hex>...\n\
+           sqlite-sync-rs ed25519-pubkey <seed-hex-32>\n\
+           sqlite-sync-rs ed25519-sign <seed-hex-32> <msg-hex>\n\
+           sqlite-sync-rs ed25519-verify <pub-hex-32> <msg-hex> <sig-hex-64>\n\
            sqlite-sync-rs self-test"
     );
 }
@@ -83,6 +87,51 @@ fn run() -> Result<(), String> {
             }
             println!("{}", bytes_to_hex(&sha256_operations(&ids)));
         }
+        "ed25519-pubkey" => {
+            if args.len() != 3 {
+                return Err("Usage: ed25519-pubkey <seed-hex-32>".to_string());
+            }
+            let raw = hex_to_bytes(&args[2])?;
+            let seed: [u8; 32] = raw
+                .try_into()
+                .map_err(|_| "Seed must be 32 bytes (64 hex chars)".to_string())?;
+            println!("{}", bytes_to_hex(&ed25519_public_key(&seed)));
+        }
+        "ed25519-sign" => {
+            if args.len() != 4 {
+                return Err("Usage: ed25519-sign <seed-hex-32> <msg-hex>".to_string());
+            }
+            let seed: [u8; 32] = hex_to_bytes(&args[2])?
+                .try_into()
+                .map_err(|_| "Seed must be 32 bytes (64 hex chars)".to_string())?;
+            let msg = if args[3].is_empty() {
+                Vec::new()
+            } else {
+                hex_to_bytes(&args[3])?
+            };
+            println!("{}", bytes_to_hex(&ed25519_sign(&seed, &msg)));
+        }
+        "ed25519-verify" => {
+            if args.len() != 5 {
+                return Err("Usage: ed25519-verify <pub-hex-32> <msg-hex> <sig-hex-64>".to_string());
+            }
+            let pk: [u8; 32] = hex_to_bytes(&args[2])?
+                .try_into()
+                .map_err(|_| "Public key must be 32 bytes (64 hex chars)".to_string())?;
+            let msg = if args[3].is_empty() {
+                Vec::new()
+            } else {
+                hex_to_bytes(&args[3])?
+            };
+            let sig: [u8; 64] = hex_to_bytes(&args[4])?
+                .try_into()
+                .map_err(|_| "Signature must be 64 bytes (128 hex chars)".to_string())?;
+            if ed25519_verify(&pk, &msg, &sig) {
+                println!("valid");
+            } else {
+                return Err("invalid signature".to_string());
+            }
+        }
         "self-test" => {
             let id = generate_uuid_v7();
             if id[6] >> 4 != 7 || id[8] >> 6 != 0b10 {
@@ -99,8 +148,14 @@ fn run() -> Result<(), String> {
                 return Err("VectorClock concurrency check failed".to_string());
             }
             let digest = sha256_operations(&[id]);
+            let seed = [0x5au8; 32];
+            let pk = ed25519_public_key(&seed);
+            let sig = ed25519_sign(&seed, &digest);
+            if !ed25519_verify(&pk, &digest, &sig) {
+                return Err("Ed25519 self-test failed".to_string());
+            }
             println!(
-                "OK uuid7={} hlc={} merged_vc={} hash={}",
+                "OK uuid7={} hlc={} merged_vc={} hash={} ed25519=ok",
                 bytes_to_hex(&id),
                 h.pack(),
                 vc_a.merge(&vc_b).to_json(),

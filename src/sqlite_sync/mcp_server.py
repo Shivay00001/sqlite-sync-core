@@ -128,12 +128,26 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "sync_audit_export",
-        "description": "Export a structured compliance audit certificate (optionally HMAC-SHA256 signed).",
+        "description": "Export a structured compliance audit certificate (Ed25519 asymmetric or HMAC-SHA256 signed).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "signing_secret": {"type": "string", "description": "Optional HMAC signing secret"},
+                "ed25519_seed": {"type": "string", "description": "Optional 64-char hex Ed25519 seed for public-key-verifiable certificates"},
             },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "sync_audit_verify_anchor",
+        "description": "Verify the audit chain against an external anchor receipt file (.jsonl/.json) to detect full-chain rewrites.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "anchor_path": {"type": "string", "description": "Path to external anchor JSON/JSONL receipt file"},
+                "public_key": {"type": "string", "description": "Optional 64-char hex Ed25519 public key to validate anchor signatures"},
+            },
+            "required": ["anchor_path"],
             "additionalProperties": False,
         },
     },
@@ -170,6 +184,7 @@ class SyncMCPServer:
             "sync_query_readonly": self._tool_query_readonly,
             "sync_audit_verify": self._tool_audit_verify,
             "sync_audit_export": self._tool_audit_export,
+            "sync_audit_verify_anchor": self._tool_audit_verify_anchor,
         }
 
     def _open_engine(self) -> SyncEngine:
@@ -303,8 +318,20 @@ class SyncMCPServer:
 
     def _tool_audit_export(self, args: dict[str, Any]) -> dict[str, Any]:
         secret = args.get("signing_secret")
+        ed_seed = args.get("ed25519_seed")
         with self._open_engine() as eng:
-            return eng.export_compliance_report(signing_secret=secret)
+            return eng.export_compliance_report(
+                signing_secret=secret,
+                ed25519_seed=ed_seed,
+            )
+
+    def _tool_audit_verify_anchor(self, args: dict[str, Any]) -> dict[str, Any]:
+        anchor_path = str(args["anchor_path"])
+        public_key = args.get("public_key")
+        with self._open_engine() as eng:
+            return eng.verify_audit_anchor(
+                anchor_path, expected_public_key=public_key
+            ).to_dict()
 
     def handle_request(self, message: dict[str, Any]) -> dict[str, Any] | None:
         """Handle a single JSON-RPC 2.0 request. Returns None for notifications."""

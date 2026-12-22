@@ -514,13 +514,23 @@ def mcp(
 
 @app.command("license")
 def license_info(
-    key: Optional[str] = typer.Option(None, "--key", help="Commercial SSLC.* license key to verify"),
+    key: Optional[str] = typer.Option(None, "--key", help="Commercial SSLC/SSLC2 license key to verify"),
+    pubkey: Optional[str] = typer.Option(None, "--pubkey", help="Ed25519 public key (hex) for SSLC2 verification"),
 ):
     """Display active license tier (AGPL-3.0 Community or verified Commercial License)."""
     from sqlite_sync.licensing import get_active_license, verify_license
 
-    info = verify_license(key) if key else get_active_license()
+    info = verify_license(key, public_key=pubkey) if key else get_active_license()
     console.print_json(data=info.to_dict())
+
+
+@app.command("keygen")
+def keygen():
+    """Generate a fresh RFC 8032 Ed25519 keypair (hex seed + public key)."""
+    from sqlite_sync import rust_backend
+
+    seed, pub = rust_backend.ed25519_generate_keypair()
+    console.print_json(data={"seed_hex": seed.hex(), "public_key_hex": pub.hex()})
 
 
 @app.command()
@@ -529,13 +539,42 @@ def audit(
     verify: bool = typer.Option(False, "--verify", help="Seal pending ops and verify SHA-256 audit chain"),
     export: Optional[str] = typer.Option(None, "--export", "-o", help="Export compliance certificate JSON to path"),
     secret: Optional[str] = typer.Option(None, "--secret", "-s", help="Optional HMAC-SHA256 signing secret"),
+    ed25519_seed: Optional[str] = typer.Option(None, "--ed25519-seed", help="32-byte hex Ed25519 seed for asymmetric signing"),
+    anchor_out: Optional[str] = typer.Option(None, "--anchor-out", help="Append signed external anchor receipt JSONL to path"),
+    anchor_file: Optional[str] = typer.Option(None, "--anchor-file", help="Verify audit chain against external anchor JSON/JSONL file"),
+    pubkey: Optional[str] = typer.Option(None, "--pubkey", help="Expected 32-byte hex Ed25519 public key for anchor verification"),
 ):
-    """Verify or export tamper-evident cryptographic audit ledger certificates."""
+    """Verify, anchor externally, or export tamper-evident cryptographic audit certificates."""
     engine = SyncEngine(db_path)
     with engine:
         engine.initialize()
+        if anchor_out and not export:
+            receipt = engine.anchor_audit_chain(
+                anchor_path=anchor_out, ed25519_seed=ed25519_seed
+            )
+            console.print_json(data=receipt)
+            return
+        if anchor_file:
+            res = engine.verify_audit_anchor(
+                anchor_file, expected_public_key=pubkey
+            ).to_dict()
+            console.print_json(data=res)
+            if not res["valid"]:
+                raise typer.Exit(code=1)
+            return
         if export:
-            cert = engine.export_compliance_report(signing_secret=secret)
+            anchor = (
+                engine.anchor_audit_chain(
+                    anchor_path=anchor_out, ed25519_seed=ed25519_seed
+                )
+                if anchor_out
+                else None
+            )
+            cert = engine.export_compliance_report(
+                signing_secret=secret,
+                ed25519_seed=ed25519_seed,
+                anchor_receipt=anchor,
+            )
             with open(export, "w", encoding="utf-8") as fh:
                 json.dump(cert, fh, indent=2)
             console.print(f"[green]Compliance report written to {export}[/green]")

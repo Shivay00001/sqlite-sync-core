@@ -359,6 +359,8 @@ def _build_agent_card(service: str) -> dict[str, Any]:
         "capabilities": [
             "atomic_trigger_capture",
             "tamper_evident_audit_chain",
+            "ed25519_audit_signatures",
+            "external_hash_anchoring",
             "signed_compliance_reports",
             "delta_bundles",
             "conflict_resolution_lww_manual",
@@ -371,6 +373,7 @@ def _build_agent_card(service: str) -> dict[str, Any]:
             "rust_cdylib",
         ],
         "auth_modes": ["hmac_sha256", "api_key_rbac"],
+        "signature_algorithms": ["Ed25519", "HMAC-SHA256"],
         "rust_backend_mode": rust_backend.get_backend_mode(),
         "mcp_command": "sqlite-sync mcp <db_path>",
         "endpoints": {
@@ -415,9 +418,20 @@ async def audit_export(
     _auth: dict[str, Any] = Depends(verify_request),
     engine: SyncEngine = Depends(get_engine),
 ):
-    """Export an HMAC-SHA256 signed compliance audit certificate."""
+    """Export an Ed25519 (when SQLITE_SYNC_AUDIT_ED25519_SEED is set) or HMAC-SHA256 compliance certificate."""
+    ed_seed = os.environ.get("SQLITE_SYNC_AUDIT_ED25519_SEED")
+    anchor_file = os.environ.get("SQLITE_SYNC_AUDIT_ANCHOR_FILE")
     with engine:
-        return engine.export_compliance_report(signing_secret=SIGNING_SECRET)
+        anchor = (
+            engine.anchor_audit_chain(anchor_path=anchor_file, ed25519_seed=ed_seed)
+            if anchor_file
+            else None
+        )
+        return engine.export_compliance_report(
+            signing_secret=None if ed_seed else SIGNING_SECRET,
+            ed25519_seed=ed_seed,
+            anchor_receipt=anchor,
+        )
 
 @app.post("/sync/handshake", dependencies=[Depends(verify_request)])
 async def handshake(request: HandshakeRequest, engine: SyncEngine = Depends(get_engine)):
@@ -1099,8 +1113,19 @@ def create_node_app(
 
     @node_app.get("/sync/audit/export")
     async def _audit_export(_auth: dict[str, Any] = Depends(_verify_node_request)):
+        ed_seed = os.environ.get("SQLITE_SYNC_AUDIT_ED25519_SEED")
+        anchor_file = os.environ.get("SQLITE_SYNC_AUDIT_ANCHOR_FILE")
         with _node_engine() as eng:
-            return eng.export_compliance_report(signing_secret=signing_secret)
+            anchor = (
+                eng.anchor_audit_chain(anchor_path=anchor_file, ed25519_seed=ed_seed)
+                if anchor_file
+                else None
+            )
+            return eng.export_compliance_report(
+                signing_secret=None if ed_seed else signing_secret,
+                ed25519_seed=ed_seed,
+                anchor_receipt=anchor,
+            )
 
     @node_app.get("/sync/conflicts")
     async def _conflicts(_auth: dict[str, Any] = Depends(_verify_node_request)):

@@ -4,6 +4,7 @@
 //! SHA-256 bundle content hashing match the Python `sqlite_sync` package
 //! byte-for-byte.
 
+pub mod ed25519;
 pub mod ffi;
 pub mod hlc;
 pub mod lww;
@@ -12,6 +13,7 @@ pub mod sha256;
 pub mod uuid7;
 pub mod vector_clock;
 
+pub use ed25519::{ed25519_public_key, ed25519_sign, ed25519_verify};
 pub use hlc::{HLClock, Hlc};
 pub use lww::{resolve_lww_field, resolve_lww_row, LwwOp, OpType};
 pub use ordering::{compare_operations, sort_operations_deterministically, OperationMeta};

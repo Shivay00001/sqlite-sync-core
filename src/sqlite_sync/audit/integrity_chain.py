@@ -5,8 +5,12 @@ USP for regulated & commercial deployments (finance/POS, healthcare, PDI,
 field logistics, legal): proves that offline SQLite operations captured across
 disconnected devices were NEVER silently modified, reordered, or deleted.
 
-Uses standard FIPS 180-4 SHA-256 hash chaining and optional HMAC-SHA256
-certificate signing (zero external dependencies, zero phone-home telemetry).
+Uses:
+- Standard FIPS 180-4 SHA-256 hash chaining (length-prefixed canonical payloads)
+- Asymmetric RFC 8032 Ed25519 signing (verify with public key only; zero shared secret)
+- External hash anchoring (append-only JSONL receipts + optional webhook hook)
+  to defeat even full-database chain rewrites by a privileged attacker
+- Backward-compatible HMAC-SHA256 signing for legacy shared-secret setups
 """
 
 from __future__ import annotations
@@ -14,10 +18,15 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
 import sqlite3
 import time
+import urllib.request
 from dataclasses import dataclass
-from typing import Any
+from pathlib import Path
+from typing import Any, Callable
+
+from sqlite_sync import rust_backend
 
 GENESIS_HASH = "0" * 64
 
@@ -35,6 +44,19 @@ CREATE TABLE IF NOT EXISTS sync_audit_chain (
     sealed_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_audit_chain_op_id ON sync_audit_chain(op_id);
+
+CREATE TABLE IF NOT EXISTS sync_audit_anchors (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    seq INTEGER NOT NULL,
+    head_hash TEXT NOT NULL CHECK(length(head_hash) = 64),
+    device_id TEXT NOT NULL,
+    anchored_at INTEGER NOT NULL,
+    anchor_target TEXT NOT NULL,
+    signature_alg TEXT,
+    public_key TEXT,
+    signature TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_audit_anchors_seq ON sync_audit_anchors(seq);
 """
 
 
@@ -58,6 +80,122 @@ class AuditVerificationResult:
             "broken_at_seq": self.broken_at_seq,
             "reason": self.reason,
         }
+
+
+@dataclass(frozen=True)
+class AnchorVerificationResult:
+    valid: bool
+    chain_result: AuditVerificationResult
+    anchors_checked: int
+    failed_anchor_seq: int | None = None
+    reason: str = "ok"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "valid": self.valid,
+            "anchors_checked": self.anchors_checked,
+            "failed_anchor_seq": self.failed_anchor_seq,
+            "reason": self.reason,
+            "chain": self.chain_result.to_dict(),
+        }
+
+
+def _canonical_json_bytes(obj: dict[str, Any]) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _normalize_key_bytes(key: bytes | str, expected_len: int, name: str) -> bytes:
+    raw = bytes.fromhex(key) if isinstance(key, str) else bytes(key)
+    if len(raw) != expected_len:
+        raise ValueError(f"{name} must be {expected_len} bytes, got {len(raw)}")
+    return raw
+
+
+def create_anchor_receipt(
+    seq: int,
+    head_hash: str,
+    device_id_hex: str,
+    ed25519_seed: bytes | str | None = None,
+    anchored_at: int | None = None,
+) -> dict[str, Any]:
+    """Create a canonical external hash anchor receipt (optionally Ed25519-signed)."""
+    receipt: dict[str, Any] = {
+        "format": "sqlite-sync-anchor-v1",
+        "device_id": device_id_hex,
+        "seq": int(seq),
+        "head_hash": str(head_hash),
+        "anchored_at": int(time.time()) if anchored_at is None else int(anchored_at),
+    }
+    if ed25519_seed is not None:
+        seed_bytes = _normalize_key_bytes(ed25519_seed, 32, "Ed25519 seed")
+        pub_hex = rust_backend.ed25519_public_key(seed_bytes).hex()
+        sig_hex = rust_backend.ed25519_sign(seed_bytes, _canonical_json_bytes(receipt)).hex()
+        receipt["signature_alg"] = "Ed25519"
+        receipt["public_key"] = pub_hex
+        receipt["signature"] = sig_hex
+    return receipt
+
+
+def verify_anchor_receipt(
+    receipt: dict[str, Any],
+    public_key: bytes | str | None = None,
+) -> bool:
+    """Verify the Ed25519 signature on an external anchor receipt."""
+    if receipt.get("format") != "sqlite-sync-anchor-v1":
+        return False
+    sig = receipt.get("signature")
+    if not sig:
+        return public_key is None
+    if receipt.get("signature_alg") != "Ed25519":
+        return False
+    key_to_use = public_key if public_key is not None else receipt.get("public_key")
+    if not key_to_use:
+        return False
+    if public_key is not None and receipt.get("public_key"):
+        expected_hex = _normalize_key_bytes(public_key, 32, "Ed25519 public key").hex()
+        if not hmac.compare_digest(expected_hex, str(receipt["public_key"]).lower()):
+            return False
+    unsigned = {
+        k: v
+        for k, v in receipt.items()
+        if k not in ("signature", "signature_alg", "public_key")
+    }
+    return rust_backend.ed25519_verify(key_to_use, _canonical_json_bytes(unsigned), str(sig))
+
+
+def load_anchor_receipts(anchor_receipt_or_path: dict[str, Any] | str | Path) -> list[dict[str, Any]]:
+    """Load one or more anchor receipts from a dict, JSON file, or append-only JSONL file."""
+    if isinstance(anchor_receipt_or_path, dict):
+        return [anchor_receipt_or_path]
+    path = Path(anchor_receipt_or_path)
+    text = path.read_text(encoding="utf-8").strip()
+    if not text:
+        return []
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                return [parsed]
+        except json.JSONDecodeError:
+            pass
+    receipts: list[dict[str, Any]] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if line:
+            receipts.append(json.loads(line))
+    return receipts
+
+
+def _default_anchor_post(url: str, receipt: dict[str, Any]) -> None:
+    req = urllib.request.Request(
+        url,
+        data=_canonical_json_bytes(receipt),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        if resp.status >= 400:
+            raise RuntimeError(f"Anchor webhook returned HTTP {resp.status}")
 
 
 def _to_bytes(val: Any) -> bytes:
@@ -363,13 +501,162 @@ class AuditChainManager:
             reason="ok",
         )
 
+    def anchor_chain(
+        self,
+        device_id_hex: str,
+        anchor_path: str | Path | None = None,
+        ed25519_seed: bytes | str | None = None,
+        webhook_url: str | None = None,
+        post_fn: Callable[[str, dict[str, Any]], None] | None = None,
+        seal_first: bool = True,
+    ) -> dict[str, Any]:
+        """
+        Persist an immutable external hash anchor receipt for the current chain head.
+
+        Anchoring outside SQLite (append-only file / WORM storage / S3 / webhook)
+        prevents even a rogue DBA with full DB write access from rewriting history.
+        """
+        if seal_first:
+            self.seal_pending_operations()
+        head_seq, head_hash = self._get_head()
+        receipt = create_anchor_receipt(
+            seq=head_seq,
+            head_hash=head_hash,
+            device_id_hex=device_id_hex,
+            ed25519_seed=ed25519_seed,
+        )
+
+        targets: list[str] = []
+        if anchor_path is not None:
+            dest = Path(anchor_path)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            line = json.dumps(receipt, sort_keys=True, separators=(",", ":")) + "\n"
+            with open(dest, "a", encoding="utf-8") as fh:
+                fh.write(line)
+                fh.flush()
+                os.fsync(fh.fileno())
+            targets.append(f"file:{dest}")
+
+        if webhook_url:
+            sender = post_fn or _default_anchor_post
+            sender(webhook_url, receipt)
+            targets.append(f"webhook:{webhook_url}")
+
+        self._conn.execute(
+            """
+            INSERT INTO sync_audit_anchors (
+                seq, head_hash, device_id, anchored_at, anchor_target,
+                signature_alg, public_key, signature
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                receipt["seq"],
+                receipt["head_hash"],
+                receipt["device_id"],
+                receipt["anchored_at"],
+                ",".join(targets) if targets else "memory",
+                receipt.get("signature_alg"),
+                receipt.get("public_key"),
+                receipt.get("signature"),
+            ),
+        )
+        self._conn.commit()
+        return receipt
+
+    def verify_against_anchor(
+        self,
+        anchor_receipt_or_path: dict[str, Any] | str | Path,
+        expected_public_key: bytes | str | None = None,
+    ) -> AnchorVerificationResult:
+        """
+        Verify both the internal hash chain AND every external anchor checkpoint.
+
+        Catches full-chain rewrites where an attacker deletes and recomputes
+        `sync_audit_chain` from scratch over tampered operations.
+        """
+        chain_res = self.verify_chain()
+        if not chain_res.valid:
+            return AnchorVerificationResult(
+                valid=False,
+                chain_result=chain_res,
+                anchors_checked=0,
+                failed_anchor_seq=chain_res.broken_at_seq,
+                reason=f"chain_invalid:{chain_res.reason}",
+            )
+
+        receipts = load_anchor_receipts(anchor_receipt_or_path)
+        if not receipts:
+            return AnchorVerificationResult(
+                valid=False,
+                chain_result=chain_res,
+                anchors_checked=0,
+                failed_anchor_seq=None,
+                reason="no_anchor_receipts_found",
+            )
+
+        checked = 0
+        for receipt in receipts:
+            seq = int(receipt.get("seq", -1))
+            expected_hash = str(receipt.get("head_hash", ""))
+            if not verify_anchor_receipt(receipt, public_key=expected_public_key):
+                return AnchorVerificationResult(
+                    valid=False,
+                    chain_result=chain_res,
+                    anchors_checked=checked,
+                    failed_anchor_seq=seq,
+                    reason="anchor_signature_invalid",
+                )
+            if seq == 0:
+                if expected_hash != GENESIS_HASH:
+                    return AnchorVerificationResult(
+                        valid=False,
+                        chain_result=chain_res,
+                        anchors_checked=checked,
+                        failed_anchor_seq=0,
+                        reason="anchor_hash_mismatch",
+                    )
+                checked += 1
+                continue
+
+            row = self._conn.execute(
+                "SELECT entry_hash FROM sync_audit_chain WHERE seq = ?",
+                (seq,),
+            ).fetchone()
+            if row is None:
+                return AnchorVerificationResult(
+                    valid=False,
+                    chain_result=chain_res,
+                    anchors_checked=checked,
+                    failed_anchor_seq=seq,
+                    reason="anchor_seq_missing",
+                )
+            if not hmac.compare_digest(str(row[0]), expected_hash):
+                return AnchorVerificationResult(
+                    valid=False,
+                    chain_result=chain_res,
+                    anchors_checked=checked,
+                    failed_anchor_seq=seq,
+                    reason="anchor_hash_mismatch",
+                )
+            checked += 1
+
+        return AnchorVerificationResult(
+            valid=True,
+            chain_result=chain_res,
+            anchors_checked=checked,
+            failed_anchor_seq=None,
+            reason="ok",
+        )
+
     def export_compliance_report(
         self,
         device_id_hex: str,
         signing_secret: bytes | str | None = None,
+        ed25519_seed: bytes | str | None = None,
+        anchor_receipt: dict[str, Any] | None = None,
         seal_first: bool = True,
     ) -> dict[str, Any]:
-        """Export an auditable, optionally HMAC-SHA256 signed compliance certificate."""
+        """Export an auditable compliance certificate (Ed25519 asymmetric or HMAC-SHA256)."""
         newly_sealed = self.seal_pending_operations() if seal_first else 0
         verification = self.verify_chain()
 
@@ -393,16 +680,24 @@ class AuditChainManager:
             "verification": verification.to_dict(),
             "table_breakdown": table_breakdown,
         }
+        if anchor_receipt is not None:
+            certificate["anchor"] = anchor_receipt
 
-        if signing_secret is not None:
+        if ed25519_seed is not None:
+            seed_bytes = _normalize_key_bytes(ed25519_seed, 32, "Ed25519 seed")
+            canonical = _canonical_json_bytes(certificate)
+            pub_hex = rust_backend.ed25519_public_key(seed_bytes).hex()
+            sig_hex = rust_backend.ed25519_sign(seed_bytes, canonical).hex()
+            certificate["signature_alg"] = "Ed25519"
+            certificate["public_key"] = pub_hex
+            certificate["signature"] = sig_hex
+        elif signing_secret is not None:
             secret_bytes = (
                 signing_secret.encode("utf-8")
                 if isinstance(signing_secret, str)
                 else signing_secret
             )
-            canonical = json.dumps(certificate, sort_keys=True, separators=(",", ":")).encode(
-                "utf-8"
-            )
+            canonical = _canonical_json_bytes(certificate)
             certificate["signature_alg"] = "HMAC-SHA256"
             certificate["signature"] = hmac.new(
                 secret_bytes, canonical, hashlib.sha256
@@ -413,20 +708,54 @@ class AuditChainManager:
 
 def verify_compliance_report(
     certificate: dict[str, Any],
-    signing_secret: bytes | str,
+    signing_secret: bytes | str | None = None,
+    public_key: bytes | str | None = None,
 ) -> bool:
-    """Verify the HMAC-SHA256 signature on an exported compliance certificate."""
+    """
+    Verify an exported compliance certificate signature.
+
+    - For `"Ed25519"` certificates: pass the trusted `public_key` (hex or 32 bytes).
+      Never requires sharing a signing secret with auditors.
+    - For `"HMAC-SHA256"` certificates: pass the shared `signing_secret`.
+    """
     provided_sig = certificate.get("signature")
-    if not provided_sig or certificate.get("signature_alg") != "HMAC-SHA256":
+    alg = certificate.get("signature_alg")
+    if not provided_sig or not alg:
         return False
-    secret_bytes = (
-        signing_secret.encode("utf-8")
-        if isinstance(signing_secret, str)
-        else signing_secret
-    )
-    unsigned = {
-        k: v for k, v in certificate.items() if k not in ("signature", "signature_alg")
-    }
-    canonical = json.dumps(unsigned, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    expected_sig = hmac.new(secret_bytes, canonical, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(str(provided_sig), expected_sig)
+
+    if alg == "Ed25519":
+        if public_key is None:
+            return False
+        try:
+            expected_pk_hex = _normalize_key_bytes(public_key, 32, "Ed25519 public key").hex()
+        except ValueError:
+            return False
+        cert_pk = certificate.get("public_key")
+        if cert_pk and not hmac.compare_digest(expected_pk_hex, str(cert_pk).lower()):
+            return False
+        unsigned = {
+            k: v
+            for k, v in certificate.items()
+            if k not in ("signature", "signature_alg", "public_key")
+        }
+        return rust_backend.ed25519_verify(
+            expected_pk_hex, _canonical_json_bytes(unsigned), str(provided_sig)
+        )
+
+    if alg == "HMAC-SHA256":
+        if signing_secret is None:
+            return False
+        secret_bytes = (
+            signing_secret.encode("utf-8")
+            if isinstance(signing_secret, str)
+            else signing_secret
+        )
+        unsigned = {
+            k: v for k, v in certificate.items() if k not in ("signature", "signature_alg")
+        }
+        expected_sig = hmac.new(
+            secret_bytes, _canonical_json_bytes(unsigned), hashlib.sha256
+        ).hexdigest()
+        return hmac.compare_digest(str(provided_sig), expected_sig)
+
+    return False

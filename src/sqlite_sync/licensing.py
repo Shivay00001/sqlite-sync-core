@@ -7,6 +7,9 @@ Supports:
 - Enterprise / OEM tier (multi-node redistribution, RBAC, priority support)
 
 License tokens are fully offline and self-contained (zero phone-home telemetry):
+- v2 (recommended, asymmetric Ed25519 — ship only the public key in deployments):
+    SSLC2.<base64url(canonical_json_payload)>.<base64url(ed25519_sig_64)>
+- v1 (legacy symmetric HMAC-SHA256):
     SSLC.<base64url(canonical_json_payload)>.<base64url(hmac_sha256_sig)>
 """
 
@@ -147,17 +150,47 @@ def issue_license(
     return f"SSLC.{_b64u_encode(raw_payload)}.{_b64u_encode(sig)}"
 
 
+def issue_license_ed25519(
+    licensee: str,
+    tier: LicenseTier | str,
+    ed25519_seed: bytes | str,
+    license_id: str,
+    expires_at: int | None = None,
+    max_nodes: int | None = None,
+    extra_features: list[str] | None = None,
+) -> str:
+    """Issue an asymmetric Ed25519 offline commercial license (`SSLC2.<payload>.<sig>`)."""
+    from sqlite_sync import rust_backend
+
+    resolved_tier = LicenseTier(tier)
+    payload: dict[str, Any] = {
+        "id": license_id,
+        "licensee": licensee,
+        "tier": resolved_tier.value,
+        "issued_at": int(time.time()),
+        "expires_at": expires_at,
+        "max_nodes": max_nodes,
+    }
+    if extra_features:
+        payload["extra_features"] = sorted(set(extra_features))
+
+    raw_payload = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    sig = rust_backend.ed25519_sign(ed25519_seed, raw_payload)
+    return f"SSLC2.{_b64u_encode(raw_payload)}.{_b64u_encode(sig)}"
+
+
 def verify_license(
     token: str | None,
     signing_secret: bytes | str | None = None,
+    public_key: bytes | str | None = None,
     now: int | None = None,
 ) -> LicenseInfo:
-    """Verify an offline commercial license token, or return AGPL-3.0 info if empty."""
+    """Verify an offline commercial license token (`SSLC2` Ed25519 or `SSLC` HMAC-SHA256)."""
     if not token or not token.strip():
         return community_license()
 
     parts = token.strip().split(".")
-    if len(parts) != 3 or parts[0] != "SSLC":
+    if len(parts) != 3 or parts[0] not in ("SSLC", "SSLC2"):
         return LicenseInfo(
             valid=False,
             tier=LicenseTier.COMMUNITY,
@@ -169,21 +202,7 @@ def verify_license(
             reason="invalid_format",
         )
 
-    raw_secret = signing_secret if signing_secret is not None else os.environ.get(
-        "SQLITE_SYNC_LICENSE_SECRET", ""
-    )
-    secret_bytes = raw_secret.encode("utf-8") if isinstance(raw_secret, str) else raw_secret
-    if not secret_bytes:
-        return LicenseInfo(
-            valid=False,
-            tier=LicenseTier.COMMUNITY,
-            licensee="",
-            license_id="",
-            expires_at=None,
-            max_nodes=None,
-            features=frozenset(),
-            reason="missing_verification_secret",
-        )
+    is_ed25519 = parts[0] == "SSLC2"
 
     try:
         raw_payload = _b64u_decode(parts[1])
@@ -200,18 +219,62 @@ def verify_license(
             reason="invalid_encoding",
         )
 
-    expected_sig = hmac.new(secret_bytes, raw_payload, hashlib.sha256).digest()
-    if not hmac.compare_digest(provided_sig, expected_sig):
-        return LicenseInfo(
-            valid=False,
-            tier=LicenseTier.COMMUNITY,
-            licensee="",
-            license_id="",
-            expires_at=None,
-            max_nodes=None,
-            features=frozenset(),
-            reason="invalid_signature",
+    if is_ed25519:
+        from sqlite_sync import rust_backend
+
+        raw_pub = public_key if public_key is not None else os.environ.get(
+            "SQLITE_SYNC_LICENSE_PUBKEY", ""
         )
+        if not raw_pub:
+            return LicenseInfo(
+                valid=False,
+                tier=LicenseTier.COMMUNITY,
+                licensee="",
+                license_id="",
+                expires_at=None,
+                max_nodes=None,
+                features=frozenset(),
+                reason="missing_verification_pubkey",
+            )
+        if not rust_backend.ed25519_verify(raw_pub, raw_payload, provided_sig):
+            return LicenseInfo(
+                valid=False,
+                tier=LicenseTier.COMMUNITY,
+                licensee="",
+                license_id="",
+                expires_at=None,
+                max_nodes=None,
+                features=frozenset(),
+                reason="invalid_signature",
+            )
+    else:
+        raw_secret = signing_secret if signing_secret is not None else os.environ.get(
+            "SQLITE_SYNC_LICENSE_SECRET", ""
+        )
+        secret_bytes = raw_secret.encode("utf-8") if isinstance(raw_secret, str) else raw_secret
+        if not secret_bytes:
+            return LicenseInfo(
+                valid=False,
+                tier=LicenseTier.COMMUNITY,
+                licensee="",
+                license_id="",
+                expires_at=None,
+                max_nodes=None,
+                features=frozenset(),
+                reason="missing_verification_secret",
+            )
+        expected_sig = hmac.new(secret_bytes, raw_payload, hashlib.sha256).digest()
+        if not hmac.compare_digest(provided_sig, expected_sig):
+            return LicenseInfo(
+                valid=False,
+                tier=LicenseTier.COMMUNITY,
+                licensee="",
+                license_id="",
+                expires_at=None,
+                max_nodes=None,
+                features=frozenset(),
+                reason="invalid_signature",
+            )
 
     try:
         payload = json.loads(raw_payload.decode("utf-8"))
@@ -259,8 +322,9 @@ def verify_license(
 
 
 def get_active_license() -> LicenseInfo:
-    """Resolve active license from SQLITE_SYNC_LICENSE_KEY / SQLITE_SYNC_LICENSE_SECRET."""
+    """Resolve active license from SQLITE_SYNC_LICENSE_KEY / _PUBKEY / _SECRET."""
     return verify_license(
         os.environ.get("SQLITE_SYNC_LICENSE_KEY"),
-        os.environ.get("SQLITE_SYNC_LICENSE_SECRET"),
+        signing_secret=os.environ.get("SQLITE_SYNC_LICENSE_SECRET"),
+        public_key=os.environ.get("SQLITE_SYNC_LICENSE_PUBKEY"),
     )
