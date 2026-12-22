@@ -530,7 +530,49 @@ def keygen():
     from sqlite_sync import rust_backend
 
     seed, pub = rust_backend.ed25519_generate_keypair()
-    console.print_json(data={"seed_hex": seed.hex(), "public_key_hex": pub.hex()})
+    console.print_json(data={
+        "seed_hex": seed.hex(),
+        "public_key_hex": pub.hex(),
+        "provider": rust_backend.get_ed25519_provider(),
+    })
+
+
+@app.command("backup")
+def backup(
+    src_db: str = typer.Argument(..., help="Source SQLite database (safe while live in WAL mode)"),
+    dst_db: str = typer.Argument(..., help="Destination backup database path"),
+):
+    """Create a crash-safe hot backup using SQLite's online backup API and verify integrity."""
+    import sqlite3
+
+    if not os.path.isfile(src_db):
+        console.print(f"[red]Source database not found: {src_db}[/red]")
+        raise typer.Exit(code=1)
+
+    dst_parent = os.path.dirname(os.path.abspath(dst_db))
+    os.makedirs(dst_parent, exist_ok=True)
+    tmp_dst = f"{dst_db}.tmp"
+
+    src_conn = sqlite3.connect(src_db)
+    dst_conn = sqlite3.connect(tmp_dst)
+    try:
+        src_conn.backup(dst_conn)
+        check = dst_conn.execute("PRAGMA integrity_check").fetchone()
+        if not check or check[0] != "ok":
+            raise RuntimeError(f"Backup integrity check failed: {check}")
+    except Exception as exc:
+        dst_conn.close()
+        src_conn.close()
+        if os.path.exists(tmp_dst):
+            os.remove(tmp_dst)
+        console.print(f"[red]Backup failed: {exc}[/red]")
+        raise typer.Exit(code=1)
+    finally:
+        dst_conn.close()
+        src_conn.close()
+
+    os.replace(tmp_dst, dst_db)
+    console.print_json(data={"status": "ok", "backup_path": dst_db, "integrity_check": "ok"})
 
 
 @app.command()

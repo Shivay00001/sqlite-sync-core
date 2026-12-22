@@ -125,11 +125,12 @@ class TestEd25519ComplianceAndAnchoring:
                 assert ok.valid is True
                 assert ok.anchors_checked == 1
 
-                # Rogue DBA attack: alters operation payload AND wipes + rebuilds
-                # a brand-new internally-valid SHA-256 chain from scratch!
+                # Rogue DBA attack: alters operation payload, drops append-only trigger,
+                # AND wipes + rebuilds a brand-new internally-valid SHA-256 chain!
                 eng.connection.execute(
                     "UPDATE sync_operations SET schema_version = 42 WHERE rowid = 1"
                 )
+                eng.connection.execute("DROP TRIGGER trg_sync_audit_chain_no_delete")
                 eng.connection.execute("DELETE FROM sync_audit_chain")
                 eng.seal_audit_chain()
 
@@ -142,7 +143,13 @@ class TestEd25519ComplianceAndAnchoring:
                 assert caught.failed_anchor_seq == 2
                 assert caught.reason == "anchor_hash_mismatch"
 
-                # Truncating audit chain also fails anchor check
+                # seal_audit_chain() self-heals the append-only trigger, so direct DELETE is blocked again!
+                import pytest
+                import sqlite3
+                with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+                    eng.connection.execute("DELETE FROM sync_audit_chain WHERE seq = 2")
+                # Truncating audit chain after dropping trigger also fails anchor check
+                eng.connection.execute("DROP TRIGGER trg_sync_audit_chain_no_delete")
                 eng.connection.execute("DELETE FROM sync_audit_chain WHERE seq = 2")
                 missing = eng.verify_audit_anchor(anchor_file, expected_public_key=pub)
                 assert missing.valid is False
@@ -174,6 +181,32 @@ class TestEd25519ComplianceAndAnchoring:
             assert cert["signature_alg"] == "Ed25519"
             assert verify_compliance_report(cert, public_key=pub) is True
             assert os.path.isfile(anchor_file)
+
+            # Public key discovery endpoint (no auth required)
+            r_pk = client.get("/sync/audit/pubkey")
+            assert r_pk.status_code == 200
+            assert r_pk.json()["signature_alg"] == "Ed25519"
+            assert r_pk.json()["public_key"] == pub.hex()
+            assert r_pk.json()["ed25519_provider"] in ("cryptography", "rust_cdylib", "rust_cli")
+
+            # Verify endpoint automatically checks configured external anchor file
+            r_ver = client.get("/sync/audit/verify", headers={"X-API-Key": secret})
+            assert r_ver.status_code == 200
+            assert r_ver.json()["valid"] is True
+            assert r_ver.json()["anchor_verification"]["anchors_checked"] == 1
+
+            # Backup CLI creates integrity-verified hot backup
+            backup_path = os.path.join(tmpdir, "srv_backup.db")
+            bk = runner.invoke(cli_app, ["backup", db_path, backup_path])
+            assert bk.exit_code == 0, bk.stdout
+            assert json.loads(bk.stdout)["integrity_check"] == "ok"
+
+            # Production default-secret guard enforced in create_node_app()
+            import pytest
+            monkeypatch.setenv("SQLITE_SYNC_ENV", "production")
+            with pytest.raises(RuntimeError, match="default signing secret"):
+                create_node_app(db_path=db_path)
+            monkeypatch.delenv("SQLITE_SYNC_ENV", raising=False)
 
             # MCP anchor verification tool
             mcp = SyncMCPServer(db_path)

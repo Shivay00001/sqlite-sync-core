@@ -57,6 +57,18 @@ CREATE TABLE IF NOT EXISTS sync_audit_anchors (
     signature TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_audit_anchors_seq ON sync_audit_anchors(seq);
+
+CREATE TRIGGER IF NOT EXISTS trg_sync_audit_chain_no_update
+BEFORE UPDATE ON sync_audit_chain
+BEGIN
+    SELECT RAISE(ABORT, 'sync_audit_chain is append-only');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_sync_audit_chain_no_delete
+BEFORE DELETE ON sync_audit_chain
+BEGIN
+    SELECT RAISE(ABORT, 'sync_audit_chain is append-only');
+END;
 """
 
 

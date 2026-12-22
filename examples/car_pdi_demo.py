@@ -149,7 +149,8 @@ def run_demo(output_dir: Path | None = None) -> dict:
         )
         attack1_result = tablet.verify_audit_integrity().to_dict()
 
-        # Step 6: Attack 2 — Rogue DBA Deletes `sync_audit_chain` & Rebuilds Fresh Valid Chain
+        # Step 6: Attack 2 — Rogue DBA Drops Append-Only Trigger, Deletes `sync_audit_chain` & Rebuilds Fresh Valid Chain
+        tablet.connection.execute("DROP TRIGGER IF EXISTS trg_sync_audit_chain_no_delete")
         tablet.connection.execute("DELETE FROM sync_audit_chain")
         tablet.seal_audit_chain()
         attack2_internal_only = tablet.verify_audit_integrity().to_dict()

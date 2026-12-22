@@ -75,7 +75,15 @@ class TestTamperEvidentAuditChain:
                 eng.connection.execute("INSERT INTO items VALUES (3, 'c')")
                 eng.seal_audit_chain()
 
-                # Forge entry_hash on seq=2
+                # Direct UPDATE is blocked by append-only SQLite trigger!
+                import pytest
+                import sqlite3
+                with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+                    eng.connection.execute(
+                        "UPDATE sync_audit_chain SET entry_hash = ? WHERE seq = 2", ("f" * 64,)
+                    )
+                # Privileged DBA drops trigger to forge entry_hash on seq=2
+                eng.connection.execute("DROP TRIGGER trg_sync_audit_chain_no_update")
                 eng.connection.execute(
                     "UPDATE sync_audit_chain SET entry_hash = ? WHERE seq = 2", ("f" * 64,)
                 )
@@ -92,7 +100,13 @@ class TestTamperEvidentAuditChain:
                 eng.connection.execute("INSERT INTO items VALUES (2, 'b')")
                 eng.seal_audit_chain()
 
-                # Delete middle seq=1 -> sequence gap at seq=2
+                # Direct DELETE is blocked by append-only SQLite trigger!
+                import pytest
+                import sqlite3
+                with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+                    eng.connection.execute("DELETE FROM sync_audit_chain WHERE seq = 1")
+                # Privileged DBA drops trigger and deletes middle seq=1 -> sequence gap at seq=2
+                eng.connection.execute("DROP TRIGGER trg_sync_audit_chain_no_delete")
                 eng.connection.execute("DELETE FROM sync_audit_chain WHERE seq = 1")
                 r2 = eng.verify_audit_integrity()
                 assert r2.valid is False

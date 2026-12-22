@@ -374,6 +374,7 @@ def _build_agent_card(service: str) -> dict[str, Any]:
         ],
         "auth_modes": ["hmac_sha256", "api_key_rbac"],
         "signature_algorithms": ["Ed25519", "HMAC-SHA256"],
+        "ed25519_provider": rust_backend.get_ed25519_provider(),
         "rust_backend_mode": rust_backend.get_backend_mode(),
         "mcp_command": "sqlite-sync mcp <db_path>",
         "endpoints": {
@@ -382,6 +383,7 @@ def _build_agent_card(service: str) -> dict[str, Any]:
             "metrics": "/sync/metrics",
             "agent_card": "/sync/agent-card",
             "conflicts": "/sync/conflicts",
+            "audit_pubkey": "/sync/audit/pubkey",
             "audit_verify": "/sync/audit/verify",
             "audit_export": "/sync/audit/export",
             "handshake": "/sync/handshake",
@@ -400,17 +402,93 @@ async def agent_card():
     return _build_agent_card("sqlite-sync")
 
 
+def _resolve_audit_pubkey_hex() -> Optional[str]:
+    from sqlite_sync import rust_backend
+
+    explicit_pub = os.environ.get("SQLITE_SYNC_AUDIT_ED25519_PUBKEY")
+    if explicit_pub:
+        return explicit_pub.strip().lower()
+    ed_seed = os.environ.get("SQLITE_SYNC_AUDIT_ED25519_SEED")
+    if ed_seed:
+        return rust_backend.ed25519_public_key(ed_seed.strip()).hex()
+    return None
+
+
+def _run_audit_verify(engine: SyncEngine) -> dict[str, Any]:
+    newly_sealed = engine.seal_audit_chain()
+    anchor_file = os.environ.get("SQLITE_SYNC_AUDIT_ANCHOR_FILE")
+    if anchor_file and os.path.isfile(anchor_file):
+        pub_hex = _resolve_audit_pubkey_hex()
+        anchor_res = engine.verify_audit_anchor(
+            anchor_file, expected_public_key=pub_hex
+        ).to_dict()
+        res = dict(anchor_res["chain"])
+        res["valid"] = bool(anchor_res["valid"])
+        if not anchor_res["valid"]:
+            res["reason"] = anchor_res["reason"]
+        res["anchor_verification"] = {
+            "valid": anchor_res["valid"],
+            "anchors_checked": anchor_res["anchors_checked"],
+            "failed_anchor_seq": anchor_res["failed_anchor_seq"],
+            "reason": anchor_res["reason"],
+        }
+        res["newly_sealed"] = newly_sealed
+        return res
+    res = engine.verify_audit_integrity().to_dict()
+    res["newly_sealed"] = newly_sealed
+    return res
+
+
+def _run_audit_export(engine: SyncEngine, fallback_secret: str) -> dict[str, Any]:
+    ed_seed = os.environ.get("SQLITE_SYNC_AUDIT_ED25519_SEED")
+    anchor_file = os.environ.get("SQLITE_SYNC_AUDIT_ANCHOR_FILE")
+    anchor_webhook = os.environ.get("SQLITE_SYNC_AUDIT_ANCHOR_WEBHOOK")
+    anchor = (
+        engine.anchor_audit_chain(
+            anchor_path=anchor_file or None,
+            ed25519_seed=ed_seed or None,
+            webhook_url=anchor_webhook or None,
+        )
+        if (anchor_file or anchor_webhook)
+        else None
+    )
+    return engine.export_compliance_report(
+        signing_secret=None if ed_seed else fallback_secret,
+        ed25519_seed=ed_seed or None,
+        anchor_receipt=anchor,
+    )
+
+
+def _audit_auto_seal_enabled() -> bool:
+    raw = os.environ.get("SQLITE_SYNC_AUDIT_AUTO_SEAL", "").lower()
+    if raw in ("1", "true", "yes"):
+        return True
+    if raw in ("0", "false", "no"):
+        return False
+    return os.environ.get("SQLITE_SYNC_ENV", "development").lower() == "production"
+
+
+@app.get("/sync/audit/pubkey")
+async def audit_pubkey():
+    """Return the node's Ed25519 audit public key (if configured) for independent verification."""
+    from sqlite_sync import rust_backend
+
+    pub_hex = _resolve_audit_pubkey_hex()
+    return {
+        "signature_alg": "Ed25519" if pub_hex else "HMAC-SHA256",
+        "public_key": pub_hex,
+        "ed25519_provider": rust_backend.get_ed25519_provider(),
+    }
+
+
 @app.get("/sync/audit/verify")
 async def audit_verify(
     _auth: dict[str, Any] = Depends(verify_request),
     engine: SyncEngine = Depends(get_engine),
 ):
-    """Seal pending ops and verify the tamper-evident SHA-256 audit chain."""
+    """Seal pending ops and verify the tamper-evident audit chain (+ external anchor if configured)."""
     with engine:
-        newly_sealed = engine.seal_audit_chain()
-        res = engine.verify_audit_integrity().to_dict()
-        res["newly_sealed"] = newly_sealed
-        return res
+        return _run_audit_verify(engine)
 
 
 @app.get("/sync/audit/export")
@@ -419,19 +497,8 @@ async def audit_export(
     engine: SyncEngine = Depends(get_engine),
 ):
     """Export an Ed25519 (when SQLITE_SYNC_AUDIT_ED25519_SEED is set) or HMAC-SHA256 compliance certificate."""
-    ed_seed = os.environ.get("SQLITE_SYNC_AUDIT_ED25519_SEED")
-    anchor_file = os.environ.get("SQLITE_SYNC_AUDIT_ANCHOR_FILE")
     with engine:
-        anchor = (
-            engine.anchor_audit_chain(anchor_path=anchor_file, ed25519_seed=ed_seed)
-            if anchor_file
-            else None
-        )
-        return engine.export_compliance_report(
-            signing_secret=None if ed_seed else SIGNING_SECRET,
-            ed25519_seed=ed_seed,
-            anchor_receipt=anchor,
-        )
+        return _run_audit_export(engine, SIGNING_SECRET)
 
 @app.post("/sync/handshake", dependencies=[Depends(verify_request)])
 async def handshake(request: HandshakeRequest, engine: SyncEngine = Depends(get_engine)):
@@ -569,6 +636,8 @@ async def push_operations(
                 source_device_id=source_device_id,
                 bundle_id=bytes.fromhex(request.bundle_id) if request.bundle_id else None
             )
+            if _audit_auto_seal_enabled() and result.applied_count > 0:
+                engine.seal_audit_chain()
             sync_operations_total.inc(result.applied_count, op_type="push", status="applied")
             if result.conflict_count:
                 sync_conflicts_total.inc(result.conflict_count, table="batch")
@@ -938,6 +1007,13 @@ def create_node_app(
     nonce store, signing secret, rate limiter, and optional AuthManager — so
     multiple `SyncNode` instances can run safely in the same process.
     """
+    if (
+        os.environ.get("SQLITE_SYNC_ENV", "development").lower() == "production"
+        and signing_secret == "change-me-in-production"
+    ):
+        raise RuntimeError(
+            "Refusing to start SyncNode in production mode with the default signing secret."
+        )
     resolved_nonce_db = nonce_db_path or f"{db_path}.nonces.db"
     resolved_dev_id = server_device_id or b"node-server-0001"
     node_security = SecurityManager(
@@ -1103,29 +1179,26 @@ def create_node_app(
     async def _agent_card():
         return _build_agent_card("sqlite-sync-node")
 
+    @node_app.get("/sync/audit/pubkey")
+    async def _audit_pubkey():
+        from sqlite_sync import rust_backend
+
+        pub_hex = _resolve_audit_pubkey_hex()
+        return {
+            "signature_alg": "Ed25519" if pub_hex else "HMAC-SHA256",
+            "public_key": pub_hex,
+            "ed25519_provider": rust_backend.get_ed25519_provider(),
+        }
+
     @node_app.get("/sync/audit/verify")
     async def _audit_verify(_auth: dict[str, Any] = Depends(_verify_node_request)):
         with _node_engine() as eng:
-            newly_sealed = eng.seal_audit_chain()
-            res = eng.verify_audit_integrity().to_dict()
-            res["newly_sealed"] = newly_sealed
-            return res
+            return _run_audit_verify(eng)
 
     @node_app.get("/sync/audit/export")
     async def _audit_export(_auth: dict[str, Any] = Depends(_verify_node_request)):
-        ed_seed = os.environ.get("SQLITE_SYNC_AUDIT_ED25519_SEED")
-        anchor_file = os.environ.get("SQLITE_SYNC_AUDIT_ANCHOR_FILE")
         with _node_engine() as eng:
-            anchor = (
-                eng.anchor_audit_chain(anchor_path=anchor_file, ed25519_seed=ed_seed)
-                if anchor_file
-                else None
-            )
-            return eng.export_compliance_report(
-                signing_secret=None if ed_seed else signing_secret,
-                ed25519_seed=ed_seed,
-                anchor_receipt=anchor,
-            )
+            return _run_audit_export(eng, signing_secret)
 
     @node_app.get("/sync/conflicts")
     async def _conflicts(_auth: dict[str, Any] = Depends(_verify_node_request)):
@@ -1199,6 +1272,8 @@ def create_node_app(
                 source_device_id=source_id,
                 bundle_id=bytes.fromhex(req.bundle_id) if req.bundle_id else None,
             )
+            if _audit_auto_seal_enabled() and result.applied_count > 0:
+                eng.seal_audit_chain()
             sync_operations_total.inc(result.applied_count, op_type="push", status="applied")
             if result.conflict_count:
                 sync_conflicts_total.inc(result.conflict_count, table="batch")

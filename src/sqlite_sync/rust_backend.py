@@ -289,6 +289,38 @@ def _normalize_bytes(val: bytes | str, expected_len: int, name: str) -> bytes:
     return raw
 
 
+def _prefer_rust_ed25519() -> bool:
+    return os.environ.get("SQLITE_SYNC_PREFER_RUST_ED25519", "").lower() in ("1", "true", "yes")
+
+
+def _has_cryptography_ed25519() -> bool:
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def get_ed25519_provider() -> str:
+    """
+    Return the active Ed25519 implementation:
+    - 'cryptography': audited, constant-time OpenSSL/Rust backend (preferred when installed)
+    - 'rust_cdylib': zero-dependency in-process Rust RFC 8032 implementation
+    - 'rust_cli': zero-dependency Rust CLI subprocess
+    - 'unavailable': neither backend available
+    """
+    if not _prefer_rust_ed25519() and _has_cryptography_ed25519():
+        return "cryptography"
+    lib = _load_cdll()
+    if lib is not None and hasattr(lib, "ssrs_ed25519_pubkey"):
+        return "rust_cdylib"
+    if find_rust_binary() is not None:
+        return "rust_cli"
+    if _has_cryptography_ed25519():
+        return "cryptography"
+    return "unavailable"
+
+
 def ed25519_generate_keypair() -> tuple[bytes, bytes]:
     """Generate a random RFC 8032 Ed25519 `(seed_32, public_key_32)` keypair."""
     seed = os.urandom(32)
@@ -296,8 +328,23 @@ def ed25519_generate_keypair() -> tuple[bytes, bytes]:
 
 
 def ed25519_public_key(seed_32: bytes | str) -> bytes:
-    """Derive a 32-byte compressed Ed25519 public key from a 32-byte seed."""
+    """
+    Derive a 32-byte compressed Ed25519 public key from a 32-byte seed.
+
+    Prefers audited constant-time `cryptography` when installed (unless
+    `SQLITE_SYNC_PREFER_RUST_ED25519=1`), falling back to Rust `cdylib` / CLI.
+    """
     seed = _normalize_bytes(seed_32, 32, "Ed25519 seed")
+    if not _prefer_rust_ed25519() and _has_cryptography_ed25519():
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+        pk = Ed25519PrivateKey.from_private_bytes(seed).public_key()
+        return pk.public_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PublicFormat.Raw,
+        )
+
     lib = _load_cdll()
     if lib is not None and hasattr(lib, "ssrs_ed25519_pubkey"):
         out = ctypes.create_string_buffer(32)
@@ -308,7 +355,7 @@ def ed25519_public_key(seed_32: bytes | str) -> bytes:
     if out_hex and len(out_hex) == 64:
         return bytes.fromhex(out_hex)
 
-    try:
+    if _has_cryptography_ed25519():
         from cryptography.hazmat.primitives import serialization
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
@@ -317,16 +364,25 @@ def ed25519_public_key(seed_32: bytes | str) -> bytes:
             encoding=serialization.Encoding.Raw,
             format=serialization.PublicFormat.Raw,
         )
-    except ImportError as exc:
-        raise RuntimeError(
-            "Ed25519 requires compiled sqlite-sync-rs library/CLI or the `cryptography` package."
-        ) from exc
+    raise RuntimeError(
+        "Ed25519 requires compiled sqlite-sync-rs library/CLI or the `cryptography` package."
+    )
 
 
 def ed25519_sign(seed_32: bytes | str, message: bytes) -> bytes:
-    """Sign `message` using RFC 8032 Ed25519, returning a 64-byte signature."""
+    """
+    Sign `message` using RFC 8032 Ed25519, returning a 64-byte signature.
+
+    Prefers audited constant-time `cryptography` when installed (unless
+    `SQLITE_SYNC_PREFER_RUST_ED25519=1`), falling back to Rust `cdylib` / CLI.
+    """
     seed = _normalize_bytes(seed_32, 32, "Ed25519 seed")
     msg = bytes(message)
+    if not _prefer_rust_ed25519() and _has_cryptography_ed25519():
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+        return Ed25519PrivateKey.from_private_bytes(seed).sign(msg)
+
     lib = _load_cdll()
     if lib is not None and hasattr(lib, "ssrs_ed25519_sign"):
         out = ctypes.create_string_buffer(64)
@@ -338,24 +394,38 @@ def ed25519_sign(seed_32: bytes | str, message: bytes) -> bytes:
     if out_hex and len(out_hex) == 128:
         return bytes.fromhex(out_hex)
 
-    try:
+    if _has_cryptography_ed25519():
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
         return Ed25519PrivateKey.from_private_bytes(seed).sign(msg)
-    except ImportError as exc:
-        raise RuntimeError(
-            "Ed25519 requires compiled sqlite-sync-rs library/CLI or the `cryptography` package."
-        ) from exc
+    raise RuntimeError(
+        "Ed25519 requires compiled sqlite-sync-rs library/CLI or the `cryptography` package."
+    )
 
 
 def ed25519_verify(public_key_32: bytes | str, message: bytes, signature_64: bytes | str) -> bool:
-    """Strictly verify an RFC 8032 Ed25519 signature."""
+    """
+    Strictly verify an RFC 8032 Ed25519 signature.
+
+    Prefers audited constant-time `cryptography` when installed (unless
+    `SQLITE_SYNC_PREFER_RUST_ED25519=1`), falling back to Rust `cdylib` / CLI.
+    """
     try:
         pk = _normalize_bytes(public_key_32, 32, "Ed25519 public key")
         sig = _normalize_bytes(signature_64, 64, "Ed25519 signature")
     except ValueError:
         return False
     msg = bytes(message)
+
+    if not _prefer_rust_ed25519() and _has_cryptography_ed25519():
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+        try:
+            Ed25519PublicKey.from_public_bytes(pk).verify(sig, msg)
+            return True
+        except InvalidSignature:
+            return False
 
     lib = _load_cdll()
     if lib is not None and hasattr(lib, "ssrs_ed25519_verify"):
@@ -375,15 +445,15 @@ def ed25519_verify(public_key_32: bytes | str, message: bytes, signature_64: byt
         except (OSError, subprocess.SubprocessError):
             pass
 
-    try:
+    if _has_cryptography_ed25519():
         from cryptography.exceptions import InvalidSignature
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-        Ed25519PublicKey.from_public_bytes(pk).verify(sig, msg)
-        return True
-    except InvalidSignature:
-        return False
-    except ImportError as exc:
-        raise RuntimeError(
-            "Ed25519 requires compiled sqlite-sync-rs library/CLI or the `cryptography` package."
-        ) from exc
+        try:
+            Ed25519PublicKey.from_public_bytes(pk).verify(sig, msg)
+            return True
+        except InvalidSignature:
+            return False
+    raise RuntimeError(
+        "Ed25519 requires compiled sqlite-sync-rs library/CLI or the `cryptography` package."
+    )
