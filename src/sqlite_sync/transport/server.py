@@ -49,6 +49,7 @@ SYNC_ENV = os.environ.get("SQLITE_SYNC_ENV", "development").lower()
 RATE_LIMIT_RPM = int(os.environ.get("SQLITE_SYNC_RATE_LIMIT_RPM", "600"))
 MAX_BODY_BYTES = int(os.environ.get("SQLITE_SYNC_MAX_BODY_BYTES", str(16 * 1024 * 1024)))
 MAX_PULL_LIMIT = 10_000
+HTTP_413_STATUS = getattr(status, "HTTP_413_CONTENT_TOO_LARGE", 413)
 AUTH_DB_PATH = os.environ.get("SQLITE_SYNC_AUTH_DB_PATH", "")
 CORS_ORIGINS = [
     o.strip() for o in os.environ.get("SQLITE_SYNC_CORS_ORIGINS", "").split(",") if o.strip()
@@ -161,7 +162,7 @@ async def limit_request_body_size(request: Request, call_next):
         try:
             if int(content_length) > MAX_BODY_BYTES:
                 return JSONResponse(
-                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    status_code=HTTP_413_STATUS,
                     content={"detail": f"Request body exceeds limit of {MAX_BODY_BYTES} bytes"},
                 )
         except ValueError:
@@ -248,7 +249,7 @@ async def verify_request(
         body_bytes = await request.body()
         if len(body_bytes) > MAX_BODY_BYTES:
             raise HTTPException(
-                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                status_code=HTTP_413_STATUS,
                 detail=f"Request body exceeds limit of {MAX_BODY_BYTES} bytes",
             )
         
@@ -382,6 +383,7 @@ def _build_agent_card(service: str) -> dict[str, Any]:
             "ready": "/sync/ready",
             "metrics": "/sync/metrics",
             "agent_card": "/sync/agent-card",
+            "license": "/sync/license",
             "conflicts": "/sync/conflicts",
             "audit_pubkey": "/sync/audit/pubkey",
             "audit_verify": "/sync/audit/verify",
@@ -400,6 +402,14 @@ def _build_agent_card(service: str) -> dict[str, Any]:
 async def agent_card():
     """AI agent discovery card describing capabilities, endpoints, and license."""
     return _build_agent_card("sqlite-sync")
+
+
+@app.get("/sync/license")
+async def license_status():
+    """Return active license tier and entitlements (zero-telemetry offline check)."""
+    from sqlite_sync.licensing import get_active_license
+
+    return get_active_license().to_dict()
 
 
 def _resolve_audit_pubkey_hex() -> Optional[str]:
@@ -601,7 +611,7 @@ async def push_operations(
             )
         if len(request.operations) > MAX_BUNDLE_OPERATIONS:
             raise HTTPException(
-                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                status_code=HTTP_413_STATUS,
                 detail=f"Batch exceeds max limit of {MAX_BUNDLE_OPERATIONS} operations",
             )
 
@@ -881,7 +891,14 @@ async def websocket_sync(websocket: WebSocket):
                         "message": f"Batch exceeds max limit of {MAX_BUNDLE_OPERATIONS} operations"
                     })
                     continue
-                ops = [deserialize_operation(op) for op in operations_data]
+                try:
+                    ops = [deserialize_operation(op) for op in operations_data]
+                except (ValueError, KeyError, TypeError) as exc:
+                    await websocket.send_json({
+                        "type": "error",
+                        "message": f"Invalid operation payload: {exc}"
+                    })
+                    continue
                 
                 with engine:
                     try:
@@ -891,6 +908,11 @@ async def websocket_sync(websocket: WebSocket):
                     except (ValueError, TypeError):
                         source_device_id = b"\x00" * 16
                     result = engine.apply_batch(ops, source_device_id)
+                    if _audit_auto_seal_enabled() and result.applied_count > 0:
+                        engine.seal_audit_chain()
+                    sync_operations_total.inc(result.applied_count, op_type="ws_push", status="applied")
+                    if result.conflict_count:
+                        sync_conflicts_total.inc(result.conflict_count, table="ws_batch")
                     
                     await websocket.send_json({
                         "type": "push_response",
@@ -911,6 +933,7 @@ async def websocket_sync(websocket: WebSocket):
                     ops = engine.get_new_operations(since_vector_clock=since_vc)
                     has_more = len(ops) > limit
                     serialized_ops = [serialize_operation(op) for op in ops[:limit]]
+                    sync_operations_total.inc(len(serialized_ops), op_type="ws_pull", status="sent")
                     
                     await websocket.send_json({
                         "type": "pull_response",
@@ -1063,7 +1086,7 @@ def create_node_app(
             try:
                 if int(cl) > max_body_bytes:
                     return JSONResponse(
-                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        status_code=HTTP_413_STATUS,
                         content={"detail": f"Request body exceeds limit of {max_body_bytes} bytes"},
                     )
             except ValueError:
@@ -1178,6 +1201,12 @@ def create_node_app(
     @node_app.get("/sync/agent-card")
     async def _agent_card():
         return _build_agent_card("sqlite-sync-node")
+
+    @node_app.get("/sync/license")
+    async def _license_status():
+        from sqlite_sync.licensing import get_active_license
+
+        return get_active_license().to_dict()
 
     @node_app.get("/sync/audit/pubkey")
     async def _audit_pubkey():
@@ -1362,12 +1391,31 @@ def create_node_app(
                     if not device_id or not hmac.compare_digest(raw_dev.lower(), device_id.lower()):
                         await websocket.send_json({"type": "error", "message": "Device ID mismatch"})
                         continue
-                    ops = [deserialize_operation(d) for d in msg.get("operations", [])]
+                    operations_data = msg.get("operations", [])
+                    if len(operations_data) > MAX_BUNDLE_OPERATIONS:
+                        await websocket.send_json({
+                            "type": "error",
+                            "message": f"Batch exceeds max limit of {MAX_BUNDLE_OPERATIONS} operations",
+                        })
+                        continue
+                    try:
+                        ops = [deserialize_operation(d) for d in operations_data]
+                    except (ValueError, KeyError, TypeError) as exc:
+                        await websocket.send_json({
+                            "type": "error",
+                            "message": f"Invalid operation payload: {exc}",
+                        })
+                        continue
                     if eng is None:
                         eng = _node_engine()
                     with eng:
                         src_id = bytes.fromhex(raw_dev) if len(raw_dev) == 32 else b"\x00" * 16
                         res = eng.apply_batch(ops, src_id)
+                        if _audit_auto_seal_enabled() and res.applied_count > 0:
+                            eng.seal_audit_chain()
+                        sync_operations_total.inc(res.applied_count, op_type="ws_push", status="applied")
+                        if res.conflict_count:
+                            sync_conflicts_total.inc(res.conflict_count, table="ws_batch")
                         await websocket.send_json({
                             "type": "push_response",
                             "accepted_count": res.applied_count,
@@ -1377,12 +1425,17 @@ def create_node_app(
                 elif mtype == "pull":
                     if eng is None:
                         eng = _node_engine()
+                    limit = max(1, min(int(msg.get("limit", 1000)), MAX_PULL_LIMIT))
                     with eng:
                         ops = eng.get_new_operations(since_vector_clock=msg.get("since_vector_clock", {}))
+                        has_more = len(ops) > limit
+                        serialized = [serialize_operation(op) for op in ops[:limit]]
+                        sync_operations_total.inc(len(serialized), op_type="ws_pull", status="sent")
                         await websocket.send_json({
                             "type": "pull_response",
-                            "operations": [serialize_operation(op) for op in ops],
-                            "count": len(ops),
+                            "operations": serialized,
+                            "count": len(serialized),
+                            "has_more": has_more,
                             "server_vector_clock": eng.get_vector_clock(),
                         })
                 elif mtype == "ack":

@@ -1,4 +1,5 @@
 import os
+import sys
 import typer
 import uvicorn
 import logging
@@ -22,7 +23,7 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("cli")
 
 def get_engine(db_path: str) -> SyncEngine:
-    if not os.path.exists(db_path) and "init" not in os.sys.argv:
+    if not os.path.exists(db_path) and "init" not in sys.argv:
         # Check if init is being called, if not, warn?
         # Actually init command handles creation.
         pass
@@ -138,6 +139,17 @@ def status(db_path: str = typer.Argument(..., help="Path to SQLite database")):
         # Unresolved Conflicts
         conflicts = engine.get_unresolved_conflicts()
         table.add_row("Unresolved Conflicts", str(len(conflicts)))
+
+        # Audit Chain & License Summary
+        from sqlite_sync.licensing import get_active_license
+
+        audit_res = engine.verify_audit_integrity()
+        table.add_row(
+            "Audit Chain",
+            f"{'VALID' if audit_res.valid else 'TAMPERED'} ({audit_res.sealed_count}/{audit_res.total_operations} sealed)",
+        )
+        lic = get_active_license()
+        table.add_row("License", f"{lic.tier.value} ({lic.licensee})")
         
         console.print(table)
         
@@ -364,15 +376,15 @@ def migrate(
                 console.print("[green]No pending migrations[/green]")
                 return
             
-            table = Table(title=f"Pending Migrations (Current Version: {current_version})")
-            table.add_column("ID", style="dim")
-            table.add_column("Type", style="cyan")
-            table.add_column("Table", style="magenta")
-            table.add_column("Column", style="yellow")
-            table.add_column("Version", style="green")
+            mig_table = Table(title=f"Pending Migrations (Current Version: {current_version})")
+            mig_table.add_column("ID", style="dim")
+            mig_table.add_column("Type", style="cyan")
+            mig_table.add_column("Table", style="magenta")
+            mig_table.add_column("Column", style="yellow")
+            mig_table.add_column("Version", style="green")
             
             for m in pending:
-                table.add_row(
+                mig_table.add_row(
                     m.migration_id.hex()[:12] + "...",
                     m.migration_type.value,
                     m.table_name,
@@ -380,7 +392,7 @@ def migrate(
                     f"{m.version_from} → {m.version_to}"
                 )
             
-            console.print(table)
+            console.print(mig_table)
             return
         
         if add_column:
@@ -516,12 +528,102 @@ def mcp(
 def license_info(
     key: Optional[str] = typer.Option(None, "--key", help="Commercial SSLC/SSLC2 license key to verify"),
     pubkey: Optional[str] = typer.Option(None, "--pubkey", help="Ed25519 public key (hex) for SSLC2 verification"),
+    secret: Optional[str] = typer.Option(None, "--secret", help="HMAC signing secret for legacy SSLC verification"),
 ):
     """Display active license tier (AGPL-3.0 Community or verified Commercial License)."""
     from sqlite_sync.licensing import get_active_license, verify_license
 
-    info = verify_license(key, public_key=pubkey) if key else get_active_license()
+    info = (
+        verify_license(key, signing_secret=secret, public_key=pubkey)
+        if key
+        else get_active_license()
+    )
     console.print_json(data=info.to_dict())
+    if key and not info.valid:
+        raise typer.Exit(code=1)
+
+
+@app.command("issue-license")
+def issue_license_cmd(
+    licensee: str = typer.Option(..., "--licensee", help="Customer / organization legal name"),
+    tier: str = typer.Option("startup", "--tier", help="Commercial tier: startup or enterprise"),
+    license_id: Optional[str] = typer.Option(None, "--id", help="Unique license ID (auto-generated if omitted)"),
+    days: int = typer.Option(365, "--days", help="Validity duration in days (0 = perpetual)"),
+    max_nodes: Optional[int] = typer.Option(None, "--max-nodes", help="Optional maximum synced node cap"),
+    extra_feature: Optional[list[str]] = typer.Option(None, "--extra-feature", help="Extra feature flag(s)"),
+    ed25519_seed: Optional[str] = typer.Option(
+        None,
+        "--ed25519-seed",
+        help="32-byte hex Ed25519 private seed (or SQLITE_SYNC_LICENSE_ED25519_SEED)",
+    ),
+    secret: Optional[str] = typer.Option(
+        None,
+        "--secret",
+        help="Legacy HMAC-SHA256 signing secret (or SQLITE_SYNC_LICENSE_SECRET)",
+    ),
+    out: Optional[str] = typer.Option(None, "--out", "-o", help="Optional JSON file path to write license bundle"),
+):
+    """Issue a signed offline commercial license token (SSLC2 Ed25519 or SSLC HMAC)."""
+    import uuid
+    from sqlite_sync import rust_backend
+    from sqlite_sync.licensing import LicenseTier, issue_license, issue_license_ed25519
+
+    try:
+        resolved_tier = LicenseTier(tier.strip().lower())
+    except ValueError:
+        console.print(f"[red]Invalid tier '{tier}'. Use 'startup' or 'enterprise'.[/red]")
+        raise typer.Exit(code=1)
+    if resolved_tier == LicenseTier.COMMUNITY:
+        console.print("[red]Community tier is AGPL-3.0 and does not use commercial keys. Use 'startup' or 'enterprise'.[/red]")
+        raise typer.Exit(code=1)
+
+    resolved_id = license_id or f"lic-{uuid.uuid4().hex[:12]}"
+    expires_at = (int(time.time()) + (days * 86400)) if days > 0 else None
+    seed_val = ed25519_seed or os.environ.get("SQLITE_SYNC_LICENSE_ED25519_SEED")
+    secret_val = secret or os.environ.get("SQLITE_SYNC_LICENSE_SECRET")
+
+    pub_hex: Optional[str] = None
+    if seed_val:
+        token = issue_license_ed25519(
+            licensee=licensee,
+            tier=resolved_tier,
+            ed25519_seed=seed_val.strip(),
+            license_id=resolved_id,
+            expires_at=expires_at,
+            max_nodes=max_nodes,
+            extra_features=extra_feature,
+        )
+        pub_hex = rust_backend.ed25519_public_key(seed_val.strip()).hex()
+        alg = "Ed25519"
+    elif secret_val:
+        token = issue_license(
+            licensee=licensee,
+            tier=resolved_tier,
+            signing_secret=secret_val,
+            license_id=resolved_id,
+            expires_at=expires_at,
+            max_nodes=max_nodes,
+            extra_features=extra_feature,
+        )
+        alg = "HMAC-SHA256"
+    else:
+        console.print("[red]Provide --ed25519-seed (recommended) or --secret to sign the license.[/red]")
+        raise typer.Exit(code=1)
+
+    payload = {
+        "license_id": resolved_id,
+        "licensee": licensee,
+        "tier": resolved_tier.value,
+        "algorithm": alg,
+        "expires_at": expires_at,
+        "max_nodes": max_nodes,
+        "token": token,
+        "public_key_hex": pub_hex,
+    }
+    if out:
+        with open(out, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2)
+    console.print_json(data=payload)
 
 
 @app.command("keygen")

@@ -102,6 +102,31 @@ export class SqliteSyncClient {
     return this._request("GET", "/sync/conflicts");
   }
 
+  async agentCard() {
+    return this._request("GET", "/sync/agent-card");
+  }
+
+  async licenseInfo() {
+    return this._request("GET", "/sync/license");
+  }
+
+  async auditPubkey() {
+    return this._request("GET", "/sync/audit/pubkey");
+  }
+
+  async auditVerify() {
+    return this._request("GET", "/sync/audit/verify");
+  }
+
+  async auditExport() {
+    return this._request("GET", "/sync/audit/export");
+  }
+
+  async metrics() {
+    const data = await this._request("GET", "/sync/metrics");
+    return typeof data?.raw === "string" ? data.raw : data;
+  }
+
   wsUrl() {
     return `${this.baseUrl.replace(/^http/, "ws")}/ws/sync`;
   }
