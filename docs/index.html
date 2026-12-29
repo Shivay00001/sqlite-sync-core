@@ -3,54 +3,267 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>sqlite-sync-core — VisionQuantech</title>
-<meta name="description" content="**A dependency-grade, local-first, offline-first SQLite synchronization primitive. Captures database changes as structured operations, packages them into self-contained bundles, and applies them deterministically across disconnected devices.">
+<title>sqlite-sync-core — Offline-First SQLite Sync &amp; Tamper-Evident Audit SDK | VisionQuantech</title>
+<meta name="description" content="Dependency-grade, local-first SQLite synchronization core (Python + Rust C-ABI + JS/ESM + MCP + Docker) with cryptographic SHA-256 audit chains, Ed25519 compliance certificates, external hash anchoring, and offline SSLC2 commercial licensing.">
 <style>
+  :root {
+    --navy: #0b1633;
+    --navy-soft: #13244f;
+    --blue: #2563eb;
+    --blue-light: #eff6ff;
+    --ink: #0f172a;
+    --muted: #475569;
+    --border: #cbd5e1;
+    --bg: #ffffff;
+    --surface: #f8fafc;
+    --ok: #15803d;
+  }
   * { box-sizing: border-box; }
-  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif; background: #ffffff; color: #1f2937; line-height: 1.6; }
-  header { background: #0d1b3e; color: #fff; padding: 28px 20px; }
-  header .brand { color: #7aa5ff; font-weight: 700; text-decoration: none; }
-  header h1 { margin: 8px 0 4px; font-size: 1.9rem; }
-  header p { margin: 0; color: #bfd3e0; }
-  main { max-width: 760px; margin: 0 auto; padding: 28px 20px 40px; }
-  h2 { color: #0d1b3e; margin-top: 28px; }
-  ul { padding-left: 22px; }
-  li { margin: 6px 0; }
-  code { background: #f2f5f7; padding: 2px 6px; border-radius: 4px; font-size: .92em; }
-  pre { background: #0d1b3e; color: #e8f0fe; padding: 14px; border-radius: 8px; overflow-x: auto; }
-  pre code { background: none; padding: 0; }
-  .btn { display: inline-block; background: #2b5ce6; color: #fff; padding: 10px 18px; border-radius: 8px; text-decoration: none; font-weight: 600; margin: 6px 8px 6px 0; }
-  .btn.ghost { background: #fff; color: #2b5ce6; border: 2px solid #2b5ce6; }
-  footer { border-top: 1px solid #d9dee3; padding: 20px; text-align: center; color: #5b6b7c; font-size: .92rem; }
-  footer a { color: #2b5ce6; font-weight: 600; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Arial, sans-serif;
+    background: var(--bg);
+    color: var(--ink);
+    line-height: 1.6;
+  }
+  header {
+    background: linear-gradient(135deg, var(--navy) 0%, var(--navy-soft) 100%);
+    color: #fff;
+    padding: 40px 20px 44px;
+  }
+  .wrap { max-width: 960px; margin: 0 auto; }
+  header .brand {
+    color: #93c5fd;
+    font-weight: 700;
+    text-decoration: none;
+    letter-spacing: 0.02em;
+    font-size: 0.95rem;
+  }
+  header h1 { margin: 10px 0 10px; font-size: 2.15rem; line-height: 1.2; }
+  header p.lead { margin: 0 0 20px; color: #dbeafe; max-width: 760px; font-size: 1.06rem; }
+  .badges { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 20px; }
+  .badge {
+    background: rgba(255,255,255,0.12);
+    border: 1px solid rgba(255,255,255,0.22);
+    color: #e2e8f0;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 0.82rem;
+    font-weight: 600;
+  }
+  .cta-row { display: flex; flex-wrap: wrap; gap: 12px; }
+  .btn {
+    display: inline-block;
+    background: var(--blue);
+    color: #fff;
+    padding: 11px 20px;
+    border-radius: 8px;
+    text-decoration: none;
+    font-weight: 600;
+    font-size: 0.95rem;
+  }
+  .btn.ghost {
+    background: transparent;
+    color: #fff;
+    border: 1.5px solid #93c5fd;
+  }
+  .btn.dark-ghost {
+    background: #fff;
+    color: var(--blue);
+    border: 1.5px solid var(--blue);
+  }
+  main { padding: 32px 20px 52px; }
+  h2 { color: var(--navy); margin: 34px 0 12px; font-size: 1.45rem; }
+  h3 { color: var(--navy); margin: 14px 0 6px; font-size: 1.06rem; }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 16px;
+    margin-top: 14px;
+  }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 18px;
+  }
+  .usp-box {
+    background: var(--blue-light);
+    border: 1px solid #bfdbfe;
+    border-left: 4px solid var(--blue);
+    border-radius: 8px;
+    padding: 18px 20px;
+    margin: 18px 0;
+  }
+  code {
+    background: #f1f5f9;
+    padding: 2px 6px;
+    border-radius: 4px;
+    font-size: 0.9em;
+  }
+  pre {
+    background: var(--navy);
+    color: #e2e8f0;
+    padding: 16px;
+    border-radius: 8px;
+    overflow-x: auto;
+    font-size: 0.9rem;
+  }
+  pre code { background: none; padding: 0; color: inherit; }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin-top: 14px;
+    font-size: 0.93rem;
+  }
+  th, td {
+    text-align: left;
+    padding: 11px 12px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+  th { background: var(--surface); color: var(--navy); font-weight: 700; }
+  ul { padding-left: 20px; margin: 8px 0; }
+  li { margin: 6px 0; color: var(--muted); }
+  li strong { color: var(--ink); }
+  .ok { color: var(--ok); font-weight: 700; }
+  footer {
+    border-top: 1px solid var(--border);
+    padding: 24px 20px;
+    text-align: center;
+    color: var(--muted);
+    font-size: 0.92rem;
+    background: var(--surface);
+  }
+  footer a { color: var(--blue); font-weight: 600; text-decoration: none; }
 </style>
 </head>
 <body>
 <header>
-  <a class="brand" href="https://visionquantech.com">VisionQuantech</a>
-  <h1>sqlite-sync-core</h1>
-  <p>**A dependency-grade, local-first, offline-first SQLite synchronization primitive. Captures database changes as structured operations, packages them into self-contained bundles, and applies them deterministically across disconnected devices.</p>
-</header>
-<main>
-    <p class="about">Welcome to the Sqlite Sync Core repository. This project is built to deliver a robust and scalable solution tailored to modern development standards.</p>
-    <h2>What it does</h2>
-    <ul>
-        <li>High Performance: Optimized for speed and efficiency.</li>
-        <li>Scalable Architecture: Designed to grow with your needs.</li>
-        <li>Clean Codebase: Follows best practices and industry standards.</li>
-        <li>Secure by Default: Engineered with security in mind.</li>
-        <li>Appropriate runtime/compiler for Python</li>
-        <li>Standard development tools</li>
-    </ul>
-    <h2>Get started</h2>
-    <pre><code>git clone https://github.com/Shivay00001/sqlite-sync-core.git</code></pre>
-    <p>
-      <a class="btn" href="https://github.com/Shivay00001/sqlite-sync-core">View on GitHub</a>
-      <a class="btn ghost" href="https://visionquantech.com">VisionQuantech</a>
+  <div class="wrap">
+    <a class="brand" href="https://visionquantech.com">VisionQuantech — Developer SDKs</a>
+    <h1>sqlite-sync-core (v0.7.1)</h1>
+    <p class="lead">
+      Dependency-grade, local-first, offline-first SQLite synchronization primitive.
+      Capture atomic changes via SQLite triggers, sync via delta <code>.bundle</code> files or HTTP/WebSocket,
+      and prove tamper-evidence with SHA-256 hash chains, Ed25519 certificates, and external anchors.
     </p>
+    <div class="badges">
+      <span class="badge">Python 3.11+ &amp; FastAPI</span>
+      <span class="badge">Rust C-ABI (libsqlite_sync_rs)</span>
+      <span class="badge">Zero-Dep JS/ESM SDK</span>
+      <span class="badge">12-Tool MCP Server</span>
+      <span class="badge">Dual License: AGPL-3.0 + SSLC2</span>
+    </div>
+    <div class="cta-row">
+      <a class="btn" href="https://visionquantech.com">Get Commercial License (SSLC2)</a>
+      <a class="btn ghost" href="https://github.com/Shivay00001/sqlite-sync-core">View Source on GitHub</a>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <div class="usp-box">
+    <h3>USP: Tamper-Evident Audit Chain + Ed25519 + External Hash Anchoring</h3>
+    <p style="margin: 6px 0 0;">
+      Built for POS, automotive PDI, healthcare, field logistics, and regulated edge apps.
+      Every synced row operation is sealed in an append-only FIPS 180-4 SHA-256 hash chain (<code>sync_audit_chain</code>),
+      signed with RFC 8032 Ed25519 compliance certificates (verifiable using only the public key),
+      and optionally anchored externally (JSONL / webhook) to catch even full-chain database rewrites by a privileged attacker.
+    </p>
+  </div>
+
+  <h2>60-Second Quickstart &amp; 2-Minute Audit Demo</h2>
+  <pre><code>git clone https://github.com/Shivay00001/sqlite-sync-core.git
+cd sqlite-sync-core
+pip install -e ".[dev,server]"
+
+# Run the Car-PDI tamper-evidence &amp; external-anchor demo
+PYTHONPATH=src python3 examples/car_pdi_demo.py</code></pre>
+
+  <h2>Core Architecture</h2>
+  <div class="grid">
+    <div class="card">
+      <h3>Sync Engine &amp; Delta Bundles</h3>
+      <ul>
+        <li><strong>Atomic Capture:</strong> SQLite triggers record <code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code> (single &amp; composite PKs).</li>
+        <li><strong>Causality:</strong> Vector clocks + HLC + UUIDv7 tie-breakers + sorted SHA-256 op hashes.</li>
+        <li><strong>Conflicts:</strong> <code>NoOpResolver</code>, <code>LWWResolver</code> (row/field + <code>DELETE</code>), <code>CustomResolver</code>.</li>
+      </ul>
+    </div>
+    <div class="card">
+      <h3>Pure-Rust Core &amp; Polyglot SDKs</h3>
+      <ul>
+        <li><strong>In-Process Rust C-ABI:</strong> <code>libsqlite_sync_rs.so</code> loaded via <code>ctypes</code> + C header <code>sqlite_sync_rs.h</code>.</li>
+        <li><strong>JS/ESM Client:</strong> Zero-dependency <code>sdk/js/sqlite-sync-client.mjs</code> (sync, conflicts, audit, agent card).</li>
+        <li><strong>Pure-Python Fallback:</strong> Works everywhere with <code>SQLITE_SYNC_RS_DISABLED=1</code>.</li>
+      </ul>
+    </div>
+    <div class="card">
+      <h3>Hardened Server, MCP &amp; Ops</h3>
+      <ul>
+        <li><strong>Auth &amp; RBAC:</strong> Per-device <code>X-API-Key</code> (<code>READ_ONLY</code>/<code>READ_WRITE</code>/<code>ADMIN</code>) + HMAC-SHA256 replay protection.</li>
+        <li><strong>Observability:</strong> <code>/sync/health</code>, <code>/sync/ready</code>, <code>/sync/metrics</code> (Prometheus), <code>/sync/agent-card</code>, <code>/sync/license</code>.</li>
+        <li><strong>AI Agent Ready:</strong> 12-tool stdio MCP server (<code>sqlite-sync mcp</code>) + crash-safe <code>sqlite-sync backup</code>.</li>
+      </ul>
+    </div>
+  </div>
+
+  <h2>Dual-Licensing Tiers (Zero Phone-Home Telemetry)</h2>
+  <p>
+    Evaluate and build open-source apps free under <strong>AGPL-3.0</strong>, or deploy closed-source SaaS and commercial edge apps
+    with an offline Ed25519 <code>SSLC2.*</code> license verified locally by <code>sqlite_sync.licensing</code>.
+  </p>
+  <table>
+    <thead>
+      <tr>
+        <th>Tier</th>
+        <th>Rights &amp; Entitlements</th>
+        <th>India (INR / UPI)</th>
+        <th>Global (USD)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Community</strong><br><code>AGPL-3.0</code></td>
+        <td>Full sync engine, delta bundles, HTTP/WS server, MCP server, Rust <code>cdylib</code> (open-source / evaluation).</td>
+        <td>₹0</td>
+        <td>$0</td>
+      </tr>
+      <tr>
+        <td><strong>Startup Commercial</strong><br><code>startup</code> (1 App, 250 Nodes)</td>
+        <td>Closed-source proprietary use, SaaS without AGPL-3.0 disclosure, RBAC API keys, offline <code>SSLC2</code> token, email support.</td>
+        <td>₹24,999 / year</td>
+        <td>$299 / year</td>
+      </tr>
+      <tr>
+        <td><strong>Growth Commercial</strong><br><code>startup</code> (3 Apps, Unlimited Nodes)</td>
+        <td>Unlimited sync nodes (<code>max_nodes: null</code>) across up to 3 commercial products + priority async integration support.</td>
+        <td>₹64,999 / year</td>
+        <td>$799 / year</td>
+      </tr>
+      <tr>
+        <td><strong>Enterprise / OEM</strong><br><code>enterprise</code> (Order Form)</td>
+        <td>OEM redistribution rights, priority SLA, Ed25519 compliance &amp; external anchor export tooling, architectural consulting.</td>
+        <td>₹1,99,000 / year+</td>
+        <td>$2,499 / year+</td>
+      </tr>
+      <tr>
+        <td><strong>48-Hr Integration Kickstart</strong><br>Optional DFY Add-on</td>
+        <td>Two-node Docker deployment, RBAC key provisioning, <code>SSLC2</code> license &amp; audit-anchor wiring on your staging stack.</td>
+        <td>₹14,999 one-time</td>
+        <td>$199 one-time</td>
+      </tr>
+    </tbody>
+  </table>
+  <p style="margin-top: 18px;">
+    <a class="btn" href="https://visionquantech.com">Request Commercial Key or GST Invoice</a>
+    <a class="btn dark-ghost" href="https://github.com/Shivay00001/sqlite-sync-core/blob/main/COMMERCIAL_LICENSE.md">Read Commercial License Terms</a>
+  </p>
 </main>
+
 <footer>
-  Built by <a href="https://visionquantech.com">VisionQuantech</a> — AI agents, apps &amp; tools for small businesses.
+  Built by <a href="https://visionquantech.com">VisionQuantech</a> — Offline-First Sync, AI Agents &amp; Developer Infrastructure.
 </footer>
 </body>
 </html>

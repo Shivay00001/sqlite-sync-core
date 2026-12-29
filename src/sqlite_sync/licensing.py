@@ -83,10 +83,23 @@ class LicenseInfo:
     def has_feature(self, feature: str) -> bool:
         return self.valid and feature in self.features
 
+    @property
+    def is_commercial(self) -> bool:
+        return self.valid and self.tier in (LicenseTier.STARTUP, LicenseTier.ENTERPRISE)
+
+    def check_node_limit(self, active_nodes: int) -> bool:
+        """Return True if active_nodes is permitted under this license."""
+        if not self.valid:
+            return False
+        if self.max_nodes is None:
+            return True
+        return active_nodes <= self.max_nodes
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "valid": self.valid,
             "tier": self.tier.value,
+            "commercial": self.is_commercial,
             "licensee": self.licensee,
             "license_id": self.license_id,
             "expires_at": self.expires_at,
